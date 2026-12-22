@@ -166,7 +166,7 @@ cat /tmp/peek-sample.log | go run ./cmd/peek --all --no-browser
 Peek uses label-driven release automation in GitHub Actions:
 
 - `release:patch`, `release:minor`, `release:major`, or `skip-release` must be set on every PR (exactly one).
-- CI validates label policy and posts a suggestion comment.
+- A read-only pull-request check validates exactly one label and shows the bump suggestion in its job summary. A separate, non-required workflow posts the suggestion comment from trusted default-branch code after validation finishes. It does not load pull-request code or artifacts. CI also runs `node --test .github/scripts/release-pr-comment.test.cjs` to cover the comment handler and label rules.
 - Recommended Conventional Commit types for PR titles/commits: `feat`, `fix`, `docs`, `chore`, `refactor`, `test`, `perf`, `ci`, `build`, `style`, `revert` (optionally with scope, and `!` for breaking changes).
 - Suggestion priority is:
   1. PR title conventional prefix (`feat:`, `feat!:`, `fix:`, `perf:`, `refactor:`, `revert:`) or `BREAKING CHANGE` marker

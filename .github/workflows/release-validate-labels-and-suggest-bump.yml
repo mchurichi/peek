@@ -1,105 +1,62 @@
 name: "Release: Validate Labels And Suggest Bump"
 
 on:
-  pull_request_target:
+  pull_request:
+    branches: [main]
     types: [opened, reopened, synchronize, edited, labeled, unlabeled, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: read
 
 jobs:
   validate-release-context:
+    # Keep this required check name unchanged.
     name: Validate Release Labels And Suggest Bump
     runs-on: ubuntu-latest
     concurrency:
-      group: release-label-suggestion-pr-${{ github.event.pull_request.number }}
+      group: release-label-validation-pr-${{ github.event.pull_request.number }}
       cancel-in-progress: true
-    permissions:
-      contents: read
-      pull-requests: write
     steps:
-      - name: Checkout repository
+      - name: Checkout trusted release helpers
         uses: actions/checkout@v7
-
-      - name: Compute release context
-        id: release_context
-        uses: ./.github/actions/compute-release-context
         with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          owner: ${{ github.repository_owner }}
-          repo: ${{ github.event.repository.name }}
-          pr-number: ${{ github.event.pull_request.number }}
-          pr-title: ${{ github.event.pull_request.title }}
-          pr-body: ${{ github.event.pull_request.body }}
-          pr-labels-json: ${{ toJSON(github.event.pull_request.labels) }}
-          include-suggestion: 'true'
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
 
-      - name: Upsert release suggestion comment and enforce label policy
+      - name: Read current PR metadata and validate
         uses: actions/github-script@v9
         with:
           script: |
-            const pr = context.payload.pull_request;
-            const issueNumber = pr.number;
-            const owner = context.repo.owner;
-            const repo = context.repo.repo;
-            const marker = '<!-- peek-release-label-suggestion -->';
-            const policyOk = '${{ steps.release_context.outputs.policy_ok }}' === 'true';
-            const suggestedLabel = '${{ steps.release_context.outputs.suggested_label }}';
-            const predictedTagDisplay = '${{ steps.release_context.outputs.suggested_next_tag_display }}';
-            const suggestionReason = `${{ steps.release_context.outputs.suggestion_reason }}`;
-            const source = '${{ steps.release_context.outputs.suggestion_source }}';
-            const signature = `${{ steps.release_context.outputs.signature }}`;
-
-            const body = [
-              marker,
-              '### Release Label Suggestion',
-              '',
-              `Suggested label: \`${suggestedLabel}\``,
-              `If merged now, estimated next tag: \`${predictedTagDisplay}\``,
-              `Why: ${suggestionReason} (source: ${source})`,
-              '',
-              'You can change this by updating PR labels before merge.',
-              '',
-              'Allowed labels (exactly one required):',
-              '- `release:patch`',
-              '- `release:minor`',
-              '- `release:major`',
-              '- `skip-release`',
-              '',
-              `<!-- signature:${signature} -->`,
-            ].join('\n');
-
-            const comments = await github.paginate(github.rest.issues.listComments, {
-              owner,
-              repo,
-              issue_number: issueNumber,
-              per_page: 100,
+            const releaseUtils = require('./.github/scripts/release-utils.cjs');
+            const { owner, repo } = context.repo;
+            const number = context.payload.pull_request.number;
+            const { data: pr } = await github.rest.pulls.get({
+              owner, repo, pull_number: number,
             });
-
-            const botComment = comments.find(c =>
-              c.user?.type === 'Bot' &&
-              typeof c.body === 'string' &&
-              c.body.includes(marker)
-            );
-
-            const oldSigMatch = botComment?.body?.match(/<!-- signature:(.*?) -->/);
-            const oldSignature = oldSigMatch ? oldSigMatch[1] : null;
-
-            if (oldSignature !== signature) {
-              if (botComment) {
-                await github.rest.issues.updateComment({
-                  owner,
-                  repo,
-                  comment_id: botComment.id,
-                  body,
-                });
-              } else {
-                await github.rest.issues.createComment({
-                  owner,
-                  repo,
-                  issue_number: issueNumber,
-                  body,
-                });
-              }
+            if (pr.head.sha !== context.payload.pull_request.head.sha ||
+                pr.base.ref !== context.payload.pull_request.base.ref) {
+              core.setFailed('The PR changed during validation; use the newest check.');
+              return;
             }
-
-            if (!policyOk) {
+            const labels = releaseUtils.releaseLabels(pr.labels);
+            const commits = await github.paginate(github.rest.pulls.listCommits, {
+              owner, repo, pull_number: number, per_page: 100,
+            });
+            const tags = await github.paginate(github.rest.repos.listTags, {
+              owner, repo, per_page: 100,
+            });
+            const suggestion = releaseUtils.suggestBump({
+              title: pr.title, body: pr.body, commits,
+            });
+            const suggestedLabel = releaseUtils.BUMP_TO_LABEL[suggestion.bump];
+            const nextTag = releaseUtils.nextTag(tags.map(t => t.name), suggestion.bump);
+            await core.summary
+              .addHeading('Release label suggestion', 2)
+              .addRaw(`Suggested: \`${suggestedLabel}\` | Next tag: \`${nextTag || 'no tag (skip-release)'}\`\n`)
+              .addRaw(`Why: ${suggestion.reason} (source: ${suggestion.source})\n`)
+              .addRaw(`Selected release labels: ${labels.join(', ') || 'none'}\n`)
+              .write();
+            if (labels.length !== 1) {
               core.setFailed('Exactly one release label is required to merge: release:patch, release:minor, release:major, or skip-release.');
             }

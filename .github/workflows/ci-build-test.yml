@@ -32,6 +32,9 @@ jobs:
           cache: 'npm'
           cache-dependency-path: package-lock.json
 
+      - name: Test release automation helpers
+        run: node --test .github/scripts/release-pr-comment.test.cjs
+
       - name: Cache Playwright Browsers
         uses: actions/cache@v6
         with:

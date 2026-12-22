@@ -1,0 +1,34 @@
+name: "Release: Comment Label Suggestion"
+
+on:
+  workflow_run:
+    workflows: ["Release: Validate Labels And Suggest Bump"]
+    types: [completed]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  comment:
+    # This is advisory only. The read-only pull_request check gates the merge.
+    if: github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-label-comment-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_branch }}
+      cancel-in-progress: false
+    steps:
+      - name: Checkout trusted default-branch code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Upsert suggestion using current PR metadata
+        uses: actions/github-script@v9
+        with:
+          script: |
+            // Never checkout a PR ref, consume its artifacts, run its code or
+            // interpolate its metadata into privileged scripts.
+            const { commentOnReleaseSuggestion } = require('./.github/scripts/release-pr-comment.cjs');
+            await commentOnReleaseSuggestion({ github, context, core });
