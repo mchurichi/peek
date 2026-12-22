@@ -111,7 +111,28 @@ function pickHigher(a, b) {
   return BUMP_PRIORITY[b.bump] > BUMP_PRIORITY[a.bump] ? b : a;
 }
 
-function suggestBump({ title, body, commits }) {
+// Keep these ecosystem defaults aligned with .github/dependabot.yml.
+// Use authenticated PR author and branch metadata, not the PR description or
+// an already-selected release label. Human PRs retain conventional policy.
+function dependabotBump(authorLogin, headRef) {
+  if (authorLogin !== "dependabot[bot]") return null;
+  const match = /^dependabot\/(go_modules|npm_and_yarn|github_actions)\//.exec(headRef || "");
+  if (!match) return null;
+  const ecosystem = match[1];
+  const bump = ecosystem === "go_modules" ? "patch" : "skip";
+  return {
+    bump,
+    reason: ecosystem === "go_modules"
+      ? "Dependabot Go dependency update affects the shipped binary"
+      : "Dependabot test or CI dependency update does not affect the shipped binary",
+    source: "Dependabot ecosystem policy",
+  };
+}
+
+function suggestBump({ title, body, commits, authorLogin, headRef }) {
+  const dependency = dependabotBump(authorLogin, headRef);
+  if (dependency) return dependency;
+
   const fromTitle =
     parseConventionalFromHeader(title || "") ||
     (/BREAKING CHANGE:/i.test(body || "")

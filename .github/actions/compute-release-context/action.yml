@@ -52,7 +52,7 @@ outputs:
     description: Display-friendly next tag from selected bump.
     value: ${{ steps.compute.outputs.selected_next_tag_display }}
   suggested_bump:
-    description: Suggested bump from title/body/commits policy.
+    description: Suggested bump from Dependabot ecosystem or title/body/commits policy.
     value: ${{ steps.compute.outputs.suggested_bump }}
   suggested_label:
     description: Suggested release label from bump suggestion.
@@ -129,10 +129,15 @@ runs:
               pull_number: prNumber,
               per_page: 100,
             });
+            const { data: pr } = await github.rest.pulls.get({
+              owner, repo, pull_number: prNumber,
+            });
             suggestion = releaseUtils.suggestBump({
               title: prTitle,
               body: prBody,
               commits,
+              authorLogin: pr.user?.login,
+              headRef: pr.head.ref,
             });
           } else {
             suggestion = selectedBump

@@ -48,6 +48,7 @@ jobs:
             });
             const suggestion = releaseUtils.suggestBump({
               title: pr.title, body: pr.body, commits,
+              authorLogin: pr.user?.login, headRef: pr.head.ref,
             });
             const suggestedLabel = releaseUtils.BUMP_TO_LABEL[suggestion.bump];
             const nextTag = releaseUtils.nextTag(tags.map(t => t.name), suggestion.bump);
