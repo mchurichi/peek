@@ -166,3 +166,5 @@ BadgerDB keys: `log:{timestamp_nano}:{id}` — enables time-range key seeking.
 - **Installer script compatibility**: keep `scripts/get-peek.sh` POSIX `sh` and aligned with GoReleaser asset names/checksum output
 - **Keep AGENTS.md up to date**: any change that alters build commands, project structure, dependencies, architecture, conventions, or critical rules documented here MUST include a corresponding update to this file in the same commit
 - **Release labels are mandatory for PRs**: exactly one of `release:patch`, `release:minor`, `release:major`, or `skip-release` is required before merge
+
+- **Release label suggestions**: authenticated Dependabot PRs use the ecosystem defaults in `.github/dependabot.yml` (Go runtime → patch; npm test tooling and Actions → skip). Keep the helper policy aligned with that configuration; suggestions are advisory and the selected label determines the release.

@@ -43,6 +43,7 @@ async function commentOnReleaseSuggestion({ github, context, core }) {
   });
   const suggestion = releaseUtils.suggestBump({
     title: pr.title, body: pr.body, commits,
+    authorLogin: pr.user?.login, headRef: pr.head.ref,
   });
   const suggestedLabel = releaseUtils.BUMP_TO_LABEL[suggestion.bump];
   const predictedTag = releaseUtils.nextTag(tags.map(t => t.name), suggestion.bump) ||
@@ -53,7 +54,7 @@ async function commentOnReleaseSuggestion({ github, context, core }) {
     '### Release Label Suggestion',
     '',
     `Suggested label: \`${suggestedLabel}\``,
-    `If merged now, estimated next tag: \`${predictedTag}\``,
+    `Estimated next tag using suggested label: \`${predictedTag}\``,
     `Why: ${suggestion.reason} (source: ${suggestion.source})`,
     '',
     'You can change this by updating PR labels before merge.',
