@@ -78,7 +78,10 @@ e2e/screenshot.mjs         Screenshot generator with realistic data
 e2e/loggen.mjs             Manual test-data log generator (json/logfmt/mixed)
 .github/workflows/ci-build-test.yml   CI pipeline (build, vet, unit tests, E2E tests)
 .github/actions/compute-release-context/action.yml Composite action that computes release-label policy and SemVer context
-.github/workflows/release-validate-labels-and-suggest-bump.yml Validate PR release labels and upsert bump suggestion comment
+.github/workflows/release-validate-labels-and-suggest-bump.yml Read-only PR release-label check and suggestion summary
+.github/workflows/release-comment-suggestion.yml Trusted post-check suggestion comment
+.github/scripts/release-pr-comment.cjs Resolve the current PR and upsert its advisory release suggestion
+.github/scripts/release-pr-comment.test.cjs Unit tests for release-label and comment handling
 .github/workflows/release-create-tag-from-merged-pr-label.yml Run main-branch CI then create SemVer tag from merged PR release label
 .github/workflows/release-publish-artifacts-from-tag.yml Publish GitHub Release artifacts on SemVer tag push
 .github/scripts/release-utils.cjs Shared release-label and SemVer helper functions for workflows
