@@ -1,4 +1,4 @@
-name: "Temporary native validation of #80"
+name: "Temporary Intel macOS validation of #80"
 
 on:
   push:
@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [macos-26-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
