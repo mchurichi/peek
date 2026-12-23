@@ -16,7 +16,8 @@ $ kubectl logs -l app=frontdesk -w | peek
 
 ## Features
 
-- 🚀 **Single binary** - No external dependencies
+- 🚀 **Single binary** - No external runtime dependencies
+- 📁 **Local file following** - Durable checkpoints, glob discovery, rotation recovery and gap diagnostics
 - 📊 **Structured log support** - Auto-detects JSON and logfmt (key-value) formats
 - 💾 **Local storage** - BadgerDB with configurable retention
 - 🔍 **Lucene queries** - Powerful search syntax
@@ -25,6 +26,8 @@ $ kubectl logs -l app=frontdesk -w | peek
 - ⚙️ **Configurable** - TOML config + CLI flags
 
 ## Installation
+
+Download a prebuilt archive from [GitHub Releases](https://github.com/mchurichi/peek/releases/latest) for Linux, macOS (Darwin) or Windows, on either `amd64` (Intel/AMD 64-bit) or `arm64` (including Apple Silicon). Extract the archive and run `peek` (`peek.exe` on Windows); check the archive against `checksums.txt`. The Linux installer below is for Linux only.
 
 ```bash
 # Linux quick install (latest) to ~/.local/bin
@@ -165,11 +168,13 @@ Use the exact primary path from `/sources` and the same `--db-path` or `--config
 
 ### Browse Previously Collected Logs
 
-Start the web UI in standalone mode to browse all stored logs:
+Start the web UI to browse all stored logs without starting any configured file input:
 
 ```bash
-peek
+peek --no-follow
 ```
+
+Plain `peek` also browses history when no file inputs are configured and stdin is not piped. If `[follow].paths` is configured, plain `peek` resumes following those files.
 
 ### Database Management
 
@@ -204,10 +209,11 @@ peek version
 
 ### Collect Mode
 
-Collects logs from stdin and starts an embedded web UI for real-time viewing:
+Collects logs from stdin and/or follows local files, with an embedded web UI for real-time viewing. Stdin-only collection defaults to fresh mode; file following shows stored history.
 
 ```bash
 cat app.log | peek [OPTIONS]
+peek --follow FILE [OPTIONS]
 
 Options:
   --follow PATH          Follow a file or quoted glob (repeatable)
@@ -229,9 +235,10 @@ Options:
 Browse previously collected logs (no stdin required):
 
 ```bash
-peek [OPTIONS]
+peek --no-follow [OPTIONS]
 
 Options:
+  --no-follow        Disable configured file inputs
   --config FILE      Path to config file (default: ~/.peek/config.toml)
   --db-path PATH    Database path (default: ~/.peek/db)
   --port PORT       HTTP port (default: 8080)
@@ -249,6 +256,9 @@ peek db stats [OPTIONS]
 
 # Delete logs from database
 peek db clean [OPTIONS]
+
+# Forget one file checkpoint, keeping existing logs
+peek db reset-source --path FILE --force
 
 Options for 'db stats':
   --config FILE      Path to config file (default: ~/.peek/config.toml)
@@ -355,6 +365,10 @@ auto_open_browser = true
 [parsing]
 format = "auto"
 auto_timestamp = true
+
+[follow]
+paths = []
+from_start = false
 ```
 
 CLI flags override config file values.
@@ -372,8 +386,8 @@ Full architecture and API details are in [docs/README.md](docs/README.md).
 # Collect + view in one command
 kubectl logs my-pod -f | peek --port 8081
 
-# Browse logs after collection ends
-peek
+# Browse logs after collection ends, without configured file following
+peek --no-follow
 
 # Collect more logs (same database)
 cat another-app.log | peek
@@ -418,7 +432,9 @@ peek/
 │   ├── query/          # Lucene query engine
 │   └── server/         # HTTP server, WebSocket, embedded UI (index.html)
 ├── internal/
-│   └── config/         # Configuration management
+│   ├── config/         # Configuration management
+│   ├── follow/         # File following, checkpoint recovery and diagnostics
+│   └── ingest/         # Shared ingestion and post-commit publication
 ├── scripts/
 │   └── get-peek.sh     # Linux install/uninstall script for GitHub release binaries
 └── go.mod
