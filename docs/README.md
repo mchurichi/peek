@@ -260,6 +260,17 @@ cat /tmp/peek-sample.log | go run ./cmd/peek --all --no-browser
 
 Every PR and the main release workflow run the existing Linux build, vet, Go race tests, release-helper tests and Chromium E2E tests. A parallel native matrix runs build, vet and all Go tests on `windows-latest` and `macos-26-intel`. Intel tests Darwin filesystem and runtime behaviour; it does not replace ARM64 execution tests. Release builds still compile both architectures. Keep test timeouts bounded and fix portability failures rather than silently skipping them.
 
+### Merge protection
+
+The [main GitHub ruleset](https://github.com/mchurichi/peek/rules/12946591) is active and was configured in repository settings (outside the workflow files). It requires changes to go through pull requests with an up-to-date base and these four successful GitHub Actions check contexts:
+
+- `build-and-test` (Linux build, vet, race and Chromium E2E).
+- `Native Go (windows-latest)`.
+- `Native Go (macos-26-intel)`.
+- `Validate Release Labels And Suggest Bump`.
+
+The check source is restricted to the GitHub Actions integration (ID 15368); a similarly named check from another integration cannot satisfy the rule. No minimum approving-review count is imposed for this personal repository. Deletion and non-fast-forward updates to main are prohibited. CodeQL and benchmark jobs are not required status contexts under this ruleset; continue to inspect their results and do not ignore genuine failures. Keep the named required check contexts stable or deliberately coordinate any workflow rename with the repository ruleset.
+
 Before starting new Peek implementation, bug fixes, CI or documentation changes, open or identify an issue with explicit acceptance criteria. Link the PR to the issue (e.g. `Closes #81`) and verify those criteria before merge. Review the documentation and agent instructions for every PR; update affected files in the same PR, or explicitly note why no documentation change is needed.
 
 ## Release Automation
@@ -267,7 +278,7 @@ Before starting new Peek implementation, bug fixes, CI or documentation changes,
 Peek uses label-driven release automation in GitHub Actions:
 
 - `release:patch`, `release:minor`, `release:major`, or `skip-release` must be set on every PR (exactly one).
-- A read-only pull-request check validates exactly one label and shows the bump suggestion in its job summary. A separate, non-required workflow posts the suggestion comment from trusted default-branch code after validation finishes. It does not load pull-request code or artifacts. CI also runs `node --test .github/scripts/release-pr-comment.test.cjs` to cover the comment handler and label rules.
+- A read-only pull-request check validates exactly one label and shows the bump suggestion in its job summary. A separate, non-required workflow posts the suggestion comment from trusted default-branch code after validation finishes. It does not load pull-request code or artifacts. CI also runs `node --test .github/scripts/*.test.cjs` to cover the comment handler, label rules, tag allocation, and publication recovery.
 - Recommended Conventional Commit types for PR titles/commits: `feat`, `fix`, `docs`, `chore`, `refactor`, `test`, `perf`, `ci`, `build`, `style`, `revert` (optionally with scope, and `!` for breaking changes).
 - Suggestion priority is:
   1. Authenticated `dependabot[bot]` PRs with recognised ecosystem branches use the defaults aligned with `.github/dependabot.yml`: `go_modules` → `release:patch`; `npm_and_yarn` and `github_actions` → `skip-release`.
@@ -275,8 +286,17 @@ Peek uses label-driven release automation in GitHub Actions:
   3. Conventional commit messages in the PR (highest inferred bump).
   4. Default to `skip-release`.
 - Suggestions are advisory; the selected release label determines the release.
-- Merged PRs to `main` auto-create a SemVer tag unless `skip-release` is selected.
-- Tag pushes (`v*.*.*`) trigger GoReleaser to publish GitHub Releases with multi-platform binaries and checksums.
+- Each main push runs the full native/Chromium CI matrix before a tag can be created. The exact merged main PR supplies the release label; ordinary `skip-release` creates no tag and does not publish. If a previous attempt already allocated a tag for that merge but the PR was then relabelled `skip-release`, the retry fails with the exact tag and SHA instead of silently leaving it unfinished or publishing unexpectedly. An authorised maintainer must inspect the existing publication and explicitly recover only that same tag, without moving or inventing a tag.
+- The entire test/tag/publish workflow uses GitHub Actions `queue: max`; up to 100 pending runs are preserved FIFO by when they started waiting (not guaranteed merge order). A newer version may not be minted from an older or diverged commit. Queue overflow or an out-of-order untagged merge requires explicit operator review; inspect canceled/failed runs before further merges.
+- A unique existing stable SemVer tag on a merge SHA is reused on retry. Before allocating a successor, the latest version must have a complete, non-draft release with all expected nonempty uploaded assets. This blocks later allocations while a prior publication is unfinished; recover that earlier tag first, then rerun queued/failed main workflows in merge order. An existing candidate tag on another commit, ambiguous tags, or a moved tag is a hard failure, never a forced update.
+- The main workflow calls the publisher directly with the allocated tag and expected commit SHA, so publishing stays in the serialized chain. Tag pushes (`v*.*.*`) and manual dispatch from `main` can also publish an existing tag. These entry points remain available for recovery/manual tagging; they do not rerun the main CI matrix and are not a substitute for the tested automatic path. All publish attempts for a given tag serialize; the publisher verifies the tag, exact source commit, and main ancestry for fresh releases before invoking GoReleaser. It skips an already published release with all six expected archives plus `checksums.txt`; it never overwrites an incomplete published release automatically.
+
+### Release recovery
+
+1. If the main tag job failed or was canceled, inspect its exact SHA and PR label before rerunning that workflow. If a tag already points to the exact tested merge, reuse it. Never delete/move a tag to retry a release. If a newer version has already been allocated and the earlier merge is untagged, stop; review the version history and release policy manually rather than tagging old code with a higher version.
+2. If publishing failed, the next new version allocation is blocked until the latest published release is complete. Inspect the release page and assets for the original tag. First prefer rerunning the failed publish job of the original main workflow. Alternatively run **Release: Publish Artifacts From Tag** manually from `main` with the existing tag and its original commit SHA (recommended to supply both). The workflow only publishes the tag and never allocates a new version.
+3. If a previous attempt left an unpublished draft, verify the draft tag/commit and assets. An authorised maintainer can delete only that unfinished draft (not the tag), then retry the same tag. Do not delete published releases or overwrite their assets. An incomplete published release requires manual review. If a newer tag exists, a missing older publication also requires manual review to avoid moving the latest release backwards.
+4. Review the actual GoReleaser result, all six expected archives and checksum file. Do not use real tags or publication to test these changes; use the mocked test suite.
 
 ## Roadmap
 

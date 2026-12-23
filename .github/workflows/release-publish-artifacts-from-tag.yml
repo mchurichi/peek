@@ -7,8 +7,25 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Tag to release (e.g. v1.2.3)'
+        description: 'Existing tag to release (e.g. v1.2.3)'
         required: true
+      expected-sha:
+        description: 'Expected commit SHA of the tag (optional for manual recovery)'
+        required: false
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+      expected-sha:
+        required: true
+        type: string
+
+# The automatic caller already holds the global release-main queue.
+# Prevent duplicate publishes of the same tag from manual/tag/called runs.
+concurrency:
+  group: release-publish-${{ inputs.tag || github.ref_name }}
+  queue: max
 
 jobs:
   publish-release-artifacts:
@@ -16,19 +33,60 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      EXPECTED_SHA: ${{ inputs.expected-sha || (github.event_name == 'push' && github.sha) || '' }}
     steps:
-      - name: Checkout
+      - name: Checkout release control code
+        uses: actions/checkout@v7
+        with:
+          # A manual recovery may target an older tag without these helpers.
+          # On tag pushes load the current main control code.
+          ref: ${{ startsWith(github.ref, 'refs/tags/') && 'main' || github.sha }}
+          persist-credentials: false
+
+      - name: Validate tag and existing publication
+        id: inspect
+        uses: actions/github-script@v9
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            if (context.eventName === 'workflow_dispatch' && context.ref !== 'refs/heads/main') {
+              throw new Error('Dispatch release recovery from main only.');
+            }
+            const { inspectPublication } = require('./.github/scripts/release-reliability.cjs');
+            const decision = await inspectPublication({
+              github, repo: context.repo, tag: process.env.RELEASE_TAG,
+              expectedSha: process.env.EXPECTED_SHA
+            });
+            core.setOutput('sha', decision.sha);
+            core.setOutput('publish', String(decision.publish));
+            if (!decision.publish) core.info('Release already published with expected assets; no changes.');
+
+      - name: Checkout exact release commit
+        if: steps.inspect.outputs.publish == 'true'
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ steps.inspect.outputs.sha }}
+          persist-credentials: false
+
+      - name: Verify source matches release tag
+        if: steps.inspect.outputs.publish == 'true'
+        env:
+          RELEASE_SHA: ${{ steps.inspect.outputs.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+          test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$RELEASE_SHA"
 
       - name: Setup Go
+        if: steps.inspect.outputs.publish == 'true'
         uses: actions/setup-go@v7
         with:
           go-version-file: 'go.mod'
 
       - name: Publish artifacts with GoReleaser
+        if: steps.inspect.outputs.publish == 'true'
         uses: goreleaser/goreleaser-action@v7
         with:
           distribution: goreleaser
@@ -36,4 +94,4 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GORELEASER_CURRENT_TAG: ${{ inputs.tag || github.ref_name }}
+          GORELEASER_CURRENT_TAG: ${{ env.RELEASE_TAG }}

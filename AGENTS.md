@@ -97,8 +97,10 @@ e2e/loggen.mjs             Manual test-data log generator (json/logfmt/mixed)
 .github/workflows/release-comment-suggestion.yml Trusted post-check suggestion comment
 .github/scripts/release-pr-comment.cjs Resolve the current PR and upsert its advisory release suggestion
 .github/scripts/release-pr-comment.test.cjs Unit tests for release-label and comment handling
-.github/workflows/release-create-tag-from-merged-pr-label.yml Run main-branch CI then create SemVer tag from merged PR release label
-.github/workflows/release-publish-artifacts-from-tag.yml Publish GitHub Release artifacts on SemVer tag push
+.github/scripts/release-reliability.cjs Resolve/create release tags and validate publication retries
+.github/scripts/release-reliability.test.cjs Mocked release allocation/publication recovery tests
+.github/workflows/release-create-tag-from-merged-pr-label.yml Queue full main CI, idempotent SemVer tag and publication from merged PR label
+.github/workflows/release-publish-artifacts-from-tag.yml Publish GitHub Release artifacts for exact tags (called, tag push, or manual recovery)
 .github/scripts/release-utils.cjs Shared release-label and SemVer helper functions for workflows
 scripts/get-peek.sh        Linux install/uninstall script for GitHub release binaries
 .goreleaser.yml            GoReleaser build/archive/checksum config
@@ -134,6 +136,7 @@ BadgerDB keys: `log:{timestamp_nano}:{id}` — enables time-range key seeking.
 ### Repository
 - **Issue first**: Before beginning new Peek implementation, fixes, CI, or documentation work, find or create a GitHub issue with clear acceptance criteria. Link the PR to that issue (e.g. `Closes #81`); verify the criteria before merging.
 - **Native CI**: Linux runs the full race and browser suites. Windows and Intel macOS run build, vet and all Go unit tests in parallel, on PRs and main. Keep tests portable and bounded; do not suppress real test failures. ARM64 is still cross-built for releases.
+- **Merge protection**: the active main ruleset requires a pull request, an up-to-date base, successful Linux and both native Go checks, and release-label validation from GitHub Actions. Do not merge while any required check is missing or failing. The ruleset prohibits branch deletion and non-fast-forward updates. See `docs/README.md#merge-protection` for the exact check contexts and settings.
 - Use Conventional Commits for all commit messages and PR titles across the entire repository (Go, UI, docs, CI, tooling): `feat:`, `fix:`, `docs:`, `chore:`, `refactor:`, `test:`, `perf:`, `ci:`, `build:`, `style:`, `revert:`; use `!` for breaking changes, e.g. `feat!:`
 
 ### Go
@@ -184,6 +187,7 @@ BadgerDB keys: `log:{timestamp_nano}:{id}` — enables time-range key seeking.
 - **Technical utilities docs**: document tools like `e2e/loggen.mjs` in `/docs/README.md`, not `/README.md`
 - **Installer script compatibility**: keep `scripts/get-peek.sh` POSIX `sh` and aligned with GoReleaser asset names/checksum output
 - **Keep documentation and agent instructions up to date**: for every PR, review `README.md`, `docs/README.md`, `AGENTS.md`, and all applicable scoped instructions under `.github/instructions/` (plus any other affected docs). Changes to user-visible behaviour, usage, APIs, configuration, build/test commands, architecture, dependencies, CI/release policy, conventions, or critical rules MUST update the affected documentation and instructions in the same PR. Keep consumer and developer guidance in their designated files; do not duplicate detailed contracts unnecessarily. In the PR description, list the documentation updated or explicitly explain why no update is required. Check this as part of acceptance before merging.
+- **Release reliability**: serialize the entire tested main tag/publish chain with the bounded non-replacing queue. Require complete publication of the preceding version before allocating a new tag. Reuse an existing unique SemVer tag on the exact merge SHA unless its PR has since been relabelled `skip-release` (fail with same-tag recovery guidance); never force-move tags or automatically overwrite a published release. Recover failed publications using their original tag and SHA; see `docs/README.md#release-automation`. Run `mise exec -- node --test .github/scripts/*.test.cjs` for release changes.
 - **Release labels are mandatory for PRs**: exactly one of `release:patch`, `release:minor`, `release:major`, or `skip-release` is required before merge
 
 - **Release label suggestions**: authenticated Dependabot PRs use the ecosystem defaults in `.github/dependabot.yml` (Go runtime → patch; npm test tooling and Actions → skip). Keep the helper policy aligned with that configuration; suggestions are advisory and the selected label determines the release.
