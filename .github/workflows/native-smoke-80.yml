@@ -1,0 +1,35 @@
+name: "Temporary native validation of #80"
+
+on:
+  push:
+    branches: [ci/native-smoke-80]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: Native (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: 2445d7337227a2ba7653a15a8124c3318264f3ab
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Native build
+        run: go build ./cmd/peek
+      - name: Vet
+        run: go vet ./...
+      - name: Go unit tests (native)
+        run: go test ./... -count=1 -v
+      - name: Repeat native rotation and recovery tests
+        if: always()
+        run: go test ./internal/follow -count=5 -v -run "Test(RapidLiveRotationAndLateWrites|OfflineAnchoredRecovery|CopytruncateShrinkAndRegrow|CrashRecovery|DisappearingPrimaryAndRenamedFile|IdempotentAnchoredRestartWithEqualRecords)$"
