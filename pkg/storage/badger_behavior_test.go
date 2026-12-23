@@ -180,8 +180,9 @@ func TestGetStatsTracksUnknownLevelAndExpandPath(t *testing.T) {
 
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	if got := expandPath("~/peek-db"); !strings.Contains(got, home) {
-		t.Fatalf("expandPath did not use HOME: %q", got)
+		t.Fatalf("expandPath did not use the configured home directory: %q", got)
 	}
 }
 
