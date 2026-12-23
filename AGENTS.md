@@ -40,6 +40,9 @@ mise exec -- npx playwright test e2e/copy.spec.mjs
 mise exec -- npx playwright test e2e/ui-prefs.spec.mjs
 mise exec -- npx playwright test e2e/lucene-query.spec.mjs
 
+# Component benchmark smoke (see docs/README.md for fixture checks)
+mise exec -- go test -run '^$' -bench . -benchmem -benchtime=10x ./internal/benchmark
+
 # Manual test log generation
 mise exec -- node e2e/loggen.mjs --count 200
 mise exec -- bash -lc 'node e2e/loggen.mjs --follow --rate 20 | go run ./cmd/peek --all --no-browser'
@@ -56,6 +59,7 @@ Use `mise exec -- gofmt` on changed Go files and `mise exec -- go vet ./...` for
 
 ```
 cmd/peek/main.go          CLI entry point, flag parsing, collect/standalone routing
+internal/benchmark/        Test-only deterministic fixtures, oracle and Go component benchmarks
 internal/follow/           File reconciliation, framing, recovery and diagnostics
 internal/ingest/           Shared parser, storage and post-commit publication
 pkg/storage/checkpoint.go  Compare-and-commit file snapshots and log batches
@@ -86,6 +90,7 @@ e2e/ui-prefs.spec.mjs      Persistent UI preferences (columns, widths, time pres
 e2e/lucene-query.spec.mjs  Lucene query features: existence (field:*), regex, FTS, +/-, wildcard
 e2e/screenshot.mjs         Screenshot generator with realistic data
 e2e/loggen.mjs             Manual test-data log generator (json/logfmt/mixed)
+.github/workflows/ci-component-benchmarks.yml   Independent Linux PR and main measurements (see docs/README.md#benchmark-artifacts)
 .github/workflows/ci-build-test.yml   CI pipeline (Linux race/E2E and Windows/Intel macOS native build, vet, tests)
 .github/actions/compute-release-context/action.yml Composite action that computes release-label policy and SemVer context
 .github/workflows/release-validate-labels-and-suggest-bump.yml Read-only PR release-label check and suggestion summary

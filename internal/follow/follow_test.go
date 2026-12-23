@@ -618,3 +618,32 @@ func TestSkipDatabaseAndRejectDirectories(t *testing.T) {
 	}
 	h.rows()
 }
+
+func TestFileLineBoundary(t *testing.T) {
+	for _, ending := range []string{"\n", "\r\n"} {
+		for _, size := range []int{256<<10 - 1, 256 << 10, 256<<10 + 1} {
+			t.Run(fmt.Sprintf("delimiter%d/beforeLF%d", len(ending), size), func(t *testing.T) {
+				h := setup(t)
+				line := strings.Repeat("x", size+1-len(ending))
+				data := "before\n" + line + ending + "after\n"
+				h.write("", data)
+				h.start(true)
+				g := h.state().Generations[0]
+				if g.Offset != int64(len(data)) {
+					t.Fatalf("offset %d, want %d", g.Offset, len(data))
+				}
+				if size > 256<<10 {
+					h.rows("before", "after")
+					if g.Rejected != 1 || !strings.HasPrefix(g.LastRejection, "oversized") {
+						t.Fatal(g.LastRejection)
+					}
+				} else {
+					h.rows("before", line, "after")
+					if g.Rejected != 0 {
+						t.Fatal(g.LastRejection)
+					}
+				}
+			})
+		}
+	}
+}

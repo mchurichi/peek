@@ -150,6 +150,48 @@ No reproducible throughput, latency, resource-use or capacity benchmarks are pub
 - Both `/health` and `/stats` call `GetStats`, which scans and decodes stored log entries; these are not constant-time readiness probes. For measurement, use a lightweight listener check and separately measure query readiness and file-source activation.
 - Measure release archive and executable sizes from the relevant build rather than assuming a fixed size.
 
+### Component benchmarks
+
+Run from the repository root with the pinned Go toolchain. The first command prints the four JSON manifests. The second checks fixture verification, timestamp ties and input boundaries. The last two run a short smoke check and Go's calibrated benchmarks.
+
+```bash
+mise exec -- go test -count=1 -v -run '^TestFixtures$' ./internal/benchmark
+mise exec -- go test -count=1 ./internal/benchmark ./internal/follow ./cmd/peek
+mise exec -- go test -run '^$' -bench . -benchmem -benchtime=10x ./internal/benchmark
+mise exec -- go test -run '^$' -bench . -benchmem ./internal/benchmark
+```
+
+Version 1 generates 100 records in memory with PCG seed 42. Standard uses 512-byte JSON lines. Mixed uses 60 JSON, 30 logfmt (256 bytes) and 10 plain text (128 bytes). Sizes include LF. Standard variants independently change service cardinality from 10 to 100 or replace repeated padding with seeded letters. Structured events start at 2025-01-01 UTC and advance one second per pair of input positions. Raw text uses the parser's ingestion time and is excluded from historical assertions. Every message starts with the producer and sequence token `p0-N`, independent of generated storage IDs or reporting runs.
+
+Each manifest records the profile, origin, record and byte counts, SHA-256, line-size and format histograms, structured level and service distributions, and expected sequence lists per query. List lengths give match counts. The verifier checks actual parsing and matching, including `request_id:"req-1"` versus longer prefixes. Fixture tests pin the digests and compare independent generations. Version intentional fixture changes and review the new digests. The manual Node generator below uses wall-clock timestamps even with a seed.
+
+Separate LF and CRLF tests count bytes before LF (including CR). At 64 KiB the default stdin scanner stops with an error. File following accepts 256 KiB, rejects larger completed lines, advances the checkpoint and continues.
+
+Read ns/op, B/op and allocs/op per named operation. Setup and fixture checks run outside the benchmark loop. Storage uses fresh temporary Badger databases with normal synchronous writes. Store cycles through 100 keys. CommitSource16 measures one 16-record transaction with a synthetic checkpoint. Both overwrite keys on repetition. Query searches 100 stored entries for one exact identifier. These are component costs only. They do not establish sustained ingestion rates, process memory, browser performance or capacity.
+
+For comparisons use a quiet Linux amd64 host (suggested reference: four cores, 8 GiB RAM, local SSD). Record revision, Go version, CPU, GOMAXPROCS, resource limits, filesystem and cache conditions. Keep them fixed across repeated runs. Treat short smoke timings as execution checks only.
+
+### Benchmark artifacts
+
+The independent **CI: Component benchmarks** workflow runs on PR heads targeting main and on pushes to main. Linux runs all 12 benchmarks without the race detector. Each of three repetitions calibrates to a 500 ms target per operation type. The measurement step has five minutes within an eight-minute job. Execution errors or incomplete measurements fail that job. Neither timing thresholds nor a dependency from the release or correctness workflows are configured.
+
+To reproduce on Linux, start in the repository root on a device-backed filesystem. This command gives Go a fresh scratch directory on that volume. Go removes its temporary databases and the subshell removes the empty directory on exit.
+
+```bash
+(
+  set -e
+  TMPDIR=$(mktemp -d "$PWD/peek-bench.XXXXXXXX")
+  export TMPDIR
+  trap 'rmdir "$TMPDIR"' EXIT
+  findmnt -T "$TMPDIR" -o SOURCE,FSTYPE,TARGET
+  GOMAXPROCS=$(nproc) mise exec -- go test -run '^$' -bench . -benchmem -count=3 -benchtime=500ms ./internal/benchmark
+)
+```
+
+Open **Actions → CI: Component benchmarks → run → Summary** for medians. Under **Artifacts**, download `components-<commit>-<run-id>-<attempt>` within 30 days. Extract each revision separately. Check `metadata.txt` for the checkout SHA, Go version, runner image, CPU count, GOMAXPROCS and scratch mount. Compare the same rows in `summary.md` and inspect all three samples in `bench.txt` for spread. Failed runs retain available output when the upload step can run.
+
+The job checks that the scratch mount has a device source. Physical storage, cache warmth and host contention can still vary. Treat these measurements as a reference for that run and reproduce suspected regressions on matched hardware before drawing conclusions.
+
 ## Linux Installer Script
 
 `scripts/get-peek.sh` provides Linux install/uninstall for release artifacts published on GitHub Releases.
