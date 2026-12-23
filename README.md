@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/mchurichi/peek/actions/workflows/ci-build-test.yml/badge.svg?branch=main)](https://github.com/mchurichi/peek/actions/workflows/ci-build-test.yml?query=branch%3Amain)
 
-A minimalist, dev-first CLI log collector and web UI. Pipe logs into `peek`, store them locally, and query them through a real-time web dashboard.
+A minimalist, dev-first CLI log collector and web UI. Follow local files or pipe logs into `peek`, store them locally, and query them through a real-time web dashboard.
 
 ```bash
 $ kubectl logs -l app=frontdesk -w | peek
@@ -85,6 +85,84 @@ The browser auto-opens to `http://localhost:8080`. Logs stream to the UI in real
 
 After stdin closes, the server stays alive so you can keep browsing — press `Ctrl+C` to exit.
 
+### Follow local files
+
+```bash
+peek --follow app.log --follow worker.log
+peek --follow 'logs/*.log' --from-start
+```
+
+Quote globs so Peek can discover new matches. Use regular text files on a local filesystem. Choose patterns for the **active logs**. A broad pattern such as `app.log*` also selects backups as primary inputs.
+
+- **First encounter** starts at the current end of each file, including new glob matches. If the existing file ends mid-line, Peek skips its continuation through the next newline. Use `--from-start` to read the current files from byte zero.
+- **Restart** resumes each saved position, even with `--from-start`. Use the same database and primary paths. File mode shows stored history. You can pipe stdin at the same time. Closing stdin leaves the files running.
+- **Rotation** starts a replacement at byte zero and drains the old open file. Peek also looks for previously followed files in the same directory after a restart.
+- **Shutdown** with Ctrl+C finishes the in-flight file batch. Peek retries complete, uncommitted lines on restart if the original bytes are still available.
+
+To save the same settings in `~/.peek/config.toml`:
+
+```toml
+[follow]
+paths = ["app.log", "logs/*.log"]
+from_start = false
+```
+
+Relative TOML paths start at the configuration directory. Relative CLI paths start at the working directory. Any `--follow` arguments replace the configured list. Use `--from-start=false` to override the TOML start policy or `peek --no-follow` to browse without starting configured inputs.
+
+#### Find logs from a file
+
+Expand a row to see source fields, filter by a value or pin it as a column.
+
+```text
+@source.name:"app.log" AND level:ERROR
+@source.path:"/var/log/my app/worker.log"
+@source.generation:*
+@source.offset > 4096
+```
+
+The path identifies the logical source across renames. Offsets cover the original bytes from `@source.offset` up to, but excluding, `@source.end`, including the newline. Application fields such as `source` are preserved. Prefix literal keys starting with `@source.` or `@fields.` with `@fields.` to query them, e.g. `@fields.@source.name`.
+
+#### Offline recovery and gaps
+
+Suppose Peek stopped at byte 800 in `app.log`. When it restarts, it finds that same file at `app.log.3` and verifies its saved content samples.
+
+| File at restart | What Peek does |
+|---|---|
+| `app.log.4` | Leaves the older archive alone |
+| `app.log.3` | Resumes the previous file at byte 800 |
+| `app.log.2` | Reads from zero if previously unseen and unclaimed |
+| `app.log.1` | Applies the same rule |
+| `app.log` | Reads the replacement from zero |
+
+This works automatically for conventional numeric renames. If `.2` is missing, Peek records a gap and still recovers `.1`. If the previous file cannot be found, Peek reports the uncertainty and skips speculative archive imports. It also excludes existing archives on first startup, including with `--from-start`. A manually restored backup placed in an intermediate slot can look like a real rotation. Peek cannot reconstruct arbitrary archive naming schemes, decompress archives or infer every rotation that happened while offline.
+
+**Copytruncate can lose data.** If the writer copies the file and truncates it in place, Peek starts a new generation on observed shrinkage or changed content samples. It never automatically imports an unverified copy to fill that gap. Bytes written between copying and truncation can disappear. A truncate and rapid regrowth with matching samples can escape detection.
+
+Inspect progress and recent gaps locally while following files:
+
+```bash
+curl http://127.0.0.1:8080/sources
+```
+
+Check `discovery_errors`, each source's `last_error`, `lag`, `gap_count`, `gaps` and `generations`. A gap reports the affected generation, reason, committed offset and last observed end. These positions describe what Peek knew at detection time. They cannot measure writes Peek never saw. A missing intermediate archive has unknown length. Gap history survives restart, including after a file is later recovered. If an archive is still available, verify its contents before manually importing it to avoid duplicates.
+
+Peek waits for LF or CRLF in file mode. Empty lines, invalid UTF-8, lines over 256 KiB before LF and forced-format mismatches are counted as rejections. Their complete byte ranges are consumed. Check `rejected` and `last_rejection` on each generation. Auto detection keeps the existing raw fallback. An unfinished line stays pending until completed or its generation becomes unavailable.
+
+Peek tracks up to 32 primary paths and 64 retained file handles. Unavailable inputs retry with backoff. If limits are reached, narrow the patterns and check diagnostics. [Recovery details and limits](docs/README.md#file-recovery) describe the discovery and history bounds.
+
+#### Cleaning and intentional re-import
+
+Retention and `peek db clean` remove logs and **preserve file positions**. Old event timestamps can cause imported records to expire under the normal retention policy. Changing the database starts an independent collection history.
+
+To re-import one current file, stop Peek and run:
+
+```bash
+peek db reset-source --path app.log --force
+peek --follow app.log --from-start
+```
+
+Use the exact primary path from `/sources` and the same `--db-path` or `--config` on both commands if applicable. Reset forgets this source's generations, exclusions and diagnostics. Existing logs remain, so re-import can create duplicates. Without `--from-start`, the usual first-encounter policy applies.
+
 ### Browse Previously Collected Logs
 
 Start the web UI in standalone mode to browse all stored logs:
@@ -132,6 +210,9 @@ Collects logs from stdin and starts an embedded web UI for real-time viewing:
 cat app.log | peek [OPTIONS]
 
 Options:
+  --follow PATH          Follow a file or quoted glob (repeatable)
+  --from-start           Read new file inputs from byte zero
+  --no-follow            Disable configured file inputs
   --all                  Show all historic logs alongside new ones (default: fresh mode)
   --config FILE          Path to config file (default: ~/.peek/config.toml)
   --db-path PATH         Database path (default: ~/.peek/db)
@@ -280,7 +361,7 @@ CLI flags override config file values.
 
 ## Architecture & API
 
-Peek runs as a single process that reads stdin, stores logs locally, and serves a web UI.
+Peek runs as a single process that reads stdin and local files, stores logs locally, and serves a web UI.
 Full architecture and API details are in [docs/README.md](docs/README.md).
 
 ## Examples

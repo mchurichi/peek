@@ -189,7 +189,11 @@ func (p *parser) parsePrimary() (Filter, error) {
 
 		// Handle quoted strings (phrase match)
 		if strings.HasPrefix(value, "\"") {
-			value = strings.Trim(value, "\"")
+			if decoded, err := strconv.Unquote(value); err == nil {
+				value = decoded
+			} else {
+				value = strings.Trim(value, "\"")
+			}
 			return &FieldFilter{Field: field, Value: value, Exact: true}, nil
 		}
 
@@ -407,6 +411,22 @@ func (p *parser) readToken() string {
 	// characters like ( ) > < inside the pattern don't end the token early.
 	for p.pos < len(p.input) {
 		ch := p.input[p.pos]
+		if ch == ':' && p.pos+1 < len(p.input) && p.input[p.pos+1] == '"' {
+			// Quoted field values include paths with spaces and escaped separators.
+			p.pos += 2
+			for p.pos < len(p.input) {
+				c := p.input[p.pos]
+				p.pos++
+				if c == '\\' && p.pos < len(p.input) {
+					p.pos++
+					continue
+				}
+				if c == '"' {
+					break
+				}
+			}
+			continue
+		}
 		if ch == ':' && p.pos+1 < len(p.input) && p.input[p.pos+1] == '/' {
 			// field:/regex/ — consume ':' and the slash-delimited pattern
 			p.pos += 2 // consume ':' and opening '/'
@@ -566,7 +586,7 @@ func (f *FieldFilter) Match(entry *storage.LogEntry) bool {
 		value = entry.Message
 	default:
 		// Check in Fields map
-		if v, ok := entry.Fields[f.Field]; ok {
+		if v, ok := entry.QueryField(f.Field); ok {
 			value = fmt.Sprintf("%v", v)
 		} else {
 			return false
@@ -638,7 +658,7 @@ func (f *WildcardFilter) Match(entry *storage.LogEntry) bool {
 	case "message":
 		value = entry.Message
 	default:
-		if v, ok := entry.Fields[f.Field]; ok {
+		if v, ok := entry.QueryField(f.Field); ok {
 			value = fmt.Sprintf("%v", v)
 		} else {
 			return false
@@ -672,7 +692,7 @@ func (f *ExistenceFilter) Match(entry *storage.LogEntry) bool {
 	case "timestamp":
 		return !entry.Timestamp.IsZero()
 	default:
-		_, ok := entry.Fields[f.Field]
+		_, ok := entry.QueryField(f.Field)
 		return ok
 	}
 }
@@ -692,7 +712,7 @@ func (f *RegexFilter) Match(entry *storage.LogEntry) bool {
 	case "message":
 		value = entry.Message
 	default:
-		if v, ok := entry.Fields[f.Field]; ok {
+		if v, ok := entry.QueryField(f.Field); ok {
 			value = fmt.Sprintf("%v", v)
 		} else {
 			return false
@@ -728,10 +748,12 @@ type NumericRangeFilter struct {
 func (f *NumericRangeFilter) Match(entry *storage.LogEntry) bool {
 	var value float64
 
-	if v, ok := entry.Fields[f.Field]; ok {
+	if v, ok := entry.QueryField(f.Field); ok {
 		switch val := v.(type) {
 		case float64:
 			value = val
+		case int64:
+			value = float64(val)
 		case int:
 			value = float64(val)
 		case string:
@@ -759,10 +781,12 @@ type NumericComparisonFilter struct {
 
 func (f *NumericComparisonFilter) Match(entry *storage.LogEntry) bool {
 	var value float64
-	if v, ok := entry.Fields[f.Field]; ok {
+	if v, ok := entry.QueryField(f.Field); ok {
 		switch val := v.(type) {
 		case float64:
 			value = val
+		case int64:
+			value = float64(val)
 		case int:
 			value = float64(val)
 		case string:

@@ -10,7 +10,13 @@ import (
 )
 
 // Config holds the application configuration
+type FollowConfig struct {
+	Paths     []string `toml:"paths"`
+	FromStart bool     `toml:"from_start"`
+}
+
 type Config struct {
+	Follow  FollowConfig  `toml:"follow"`
 	Storage StorageConfig `toml:"storage"`
 	Server  ServerConfig  `toml:"server"`
 	Parsing ParsingConfig `toml:"parsing"`
@@ -76,6 +82,22 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("failed to decode config file: %w", err)
 	}
 
+	for i, p := range cfg.Follow.Paths {
+		if p == "" {
+			return nil, fmt.Errorf("empty follow path")
+		}
+		if strings.HasPrefix(p, "~/") {
+			home, err := os.UserHomeDir()
+			if err != nil {
+				return nil, err
+			}
+			p = filepath.Join(home, p[2:])
+		}
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(filepath.Dir(path), p)
+		}
+		cfg.Follow.Paths[i] = p
+	}
 	return cfg, nil
 }
 

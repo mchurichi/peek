@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -29,14 +30,18 @@ type Server struct {
 	mu            sync.RWMutex
 	defaultFilter query.Filter // Default filter applied to all queries (e.g., for fresh mode)
 	httpServer    *http.Server
-	stopBroadcast chan struct{}
+	Sources       func() []byte
+	stopping      bool
+	pumps         sync.WaitGroup
 }
 
 type client struct {
-	conn      *websocket.Conn
-	query     string
-	filter    query.Filter
-	timeRange *storage.TimeRange
+	conn         *websocket.Conn
+	query        string
+	filter       query.Filter
+	timeRange    *storage.TimeRange
+	initializing bool
+	pending      []*storage.LogEntry
 	// send carries either *storage.LogEntry (live stream) or map[string]interface{} (results/control).
 	// All writes to conn are serialised through writePump which drains this channel.
 	send chan interface{}
@@ -47,13 +52,7 @@ type client struct {
 func NewServer(storage *storage.BadgerStorage, startTime *time.Time) *Server {
 	s := &Server{
 		storage: storage,
-		upgrader: websocket.Upgrader{
-			CheckOrigin: func(r *http.Request) bool {
-				return true // Allow all origins for local dev
-			},
-		},
-		clients:       make(map[*websocket.Conn]*client),
-		stopBroadcast: make(chan struct{}),
+		clients: make(map[*websocket.Conn]*client),
 	}
 
 	// If startTime is provided, create a default filter for fresh mode
@@ -69,6 +68,24 @@ func NewServer(storage *storage.BadgerStorage, startTime *time.Time) *Server {
 
 // Start starts the HTTP server
 func (s *Server) Start(port int) error {
+	ln, err := s.Listen(port)
+	if err != nil {
+		return err
+	}
+	return s.Serve(ln)
+}
+
+// Listen binds before collection starts, so a port conflict cannot advance checkpoints.
+func (s *Server) Listen(port int) (net.Listener, error) {
+	host := ""
+	if s.Sources != nil {
+		host = "127.0.0.1"
+	}
+	ln, err := net.Listen("tcp", fmt.Sprintf("%s:%d", host, port))
+	if err != nil {
+		return nil, err
+	}
+	log.Printf("Starting server on http://localhost:%d", ln.Addr().(*net.TCPAddr).Port)
 	mux := http.NewServeMux()
 
 	// Serve static web UI
@@ -84,49 +101,40 @@ func (s *Server) Start(port int) error {
 	mux.HandleFunc("/fields", s.handleFields)
 	mux.HandleFunc("/logs", s.handleWebSocket)
 
-	addr := fmt.Sprintf(":%d", port)
-	log.Printf("Starting server on http://localhost%s", addr)
+	mux.HandleFunc("GET /sources", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		if s.Sources == nil {
+			_, _ = w.Write([]byte(`{"sources":[]}`))
+			return
+		}
+		_, _ = w.Write(s.Sources())
+	})
+	s.httpServer = &http.Server{Handler: mux}
+	return ln, nil
+}
 
-	httpSrv := &http.Server{
-		Addr:    addr,
-		Handler: mux,
-	}
-	s.mu.Lock()
-	s.httpServer = httpSrv
-	s.mu.Unlock()
-
-	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+func (s *Server) Serve(ln net.Listener) error {
+	if err := s.httpServer.Serve(ln); err != nil && err != http.ErrServerClosed {
 		return err
 	}
 	return nil
 }
 
-// Shutdown gracefully stops the broadcast worker, closes WebSocket connections,
-// and shuts down the HTTP server. Must be called before closing the storage.
+// Shutdown joins WebSocket readers (including their initial queries) before storage closes.
 func (s *Server) Shutdown(ctx context.Context) {
-	// Stop broadcast worker so it no longer accesses storage
-	select {
-	case <-s.stopBroadcast:
-	default:
-		close(s.stopBroadcast)
-	}
-
-	// Close all active WebSocket connections so their goroutines exit
 	s.mu.Lock()
+	s.stopping = true
 	for conn := range s.clients {
-		conn.WriteMessage(websocket.CloseMessage,
-			websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
 		conn.Close()
 	}
 	s.mu.Unlock()
-
-	// Gracefully shut down the HTTP server
-	s.mu.RLock()
-	httpSrv := s.httpServer
-	s.mu.RUnlock()
-	if httpSrv != nil {
-		httpSrv.Shutdown(ctx) //nolint:errcheck
+	if s.httpServer != nil {
+		if err := s.httpServer.Shutdown(ctx); err != nil {
+			_ = s.httpServer.Close()
+		}
 	}
+	s.pumps.Wait()
 }
 
 // handleVanJS serves the bundled VanJS library
@@ -318,14 +326,15 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
+	if s.stopping {
+		conn.Close()
+		s.mu.Unlock()
+		return
+	}
 	s.clients[conn] = c
+	s.pumps.Go(func() { s.writePump(c) })
+	s.pumps.Go(func() { s.readPump(c) })
 	s.mu.Unlock()
-
-	// Start sender goroutine
-	go s.writePump(c)
-
-	// Start reader goroutine
-	go s.readPump(c)
 }
 
 // readPump reads messages from the WebSocket
@@ -395,21 +404,28 @@ func (s *Server) readPump(c *client) {
 				}
 			}
 
+			s.mu.Lock()
+			c.initializing = true
 			c.filter = filter
 			c.timeRange = tr
 
-			// Send initial results
-			go s.sendInitialResults(c, filter)
+			s.mu.Unlock()
+			s.sendInitialResults(c, filter)
 
 		} else if msg.Action == "unsubscribe" {
+			s.mu.Lock()
 			c.filter = nil
 			c.timeRange = nil
+			s.mu.Unlock()
 		}
 	}
 }
 
 // writePump sends messages to the WebSocket — only goroutine allowed to write.
 func (s *Server) writePump(c *client) {
+	if c.conn != nil {
+		defer c.conn.Close()
+	}
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 
@@ -463,62 +479,46 @@ func (s *Server) sendInitialResults(c *client, q query.Filter) {
 		"took_ms": 0,
 	}
 
-	select {
-	case c.send <- msg:
-	case <-c.done:
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c.initializing = false
+	c.enqueue(msg)
+	for _, e := range c.pending {
+		c.enqueue(e)
 	}
+	c.pending = nil
 }
 
-// BroadcastLog broadcasts a new log entry to all connected clients
-func (s *Server) BroadcastLog(entry *storage.LogEntry) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	for _, c := range s.clients {
-		if c.filter == nil || c.filter.Match(entry) {
-			select {
-			case c.send <- entry:
-			default:
-				// Channel full, skip
-			}
+// A slow subscriber reconnects and gets a fresh query rather than holding
+// up the transaction path or silently dropping individual records.
+func (c *client) enqueue(msg any) {
+	select {
+	case <-c.done:
+	case c.send <- msg:
+	default:
+		if c.conn != nil {
+			c.conn.Close()
 		}
 	}
 }
 
-// StartBroadcastWorker starts a worker that broadcasts new logs
-func (s *Server) StartBroadcastWorker() {
-	go func() {
-		ticker := time.NewTicker(100 * time.Millisecond)
-		defer ticker.Stop()
-		s.runBroadcastWorker(ticker.C, time.Now())
-	}()
-}
-
-// runBroadcastWorker accepts the tick stream so its polling behaviour can be
-// exercised without relying on scheduler and database write timing.
-func (s *Server) runBroadcastWorker(ticks <-chan time.Time, lastCheck time.Time) {
-	for {
-		select {
-		case <-s.stopBroadcast:
-			return
-		case <-ticks:
-			now := time.Now()
-
-			// Query for new entries since last check
-			entries := make([]*storage.LogEntry, 0, 100)
-			s.storage.Scan(func(entry *storage.LogEntry) error {
-				if entry.Timestamp.After(lastCheck) {
-					entries = append(entries, entry)
-				}
-				return nil
-			})
-
-			// Broadcast new entries
-			for _, entry := range entries {
-				s.BroadcastLog(entry)
+// BroadcastLog only receives committed entries. Event timestamps can be
+// historical, so they cannot be used as a publication cursor.
+func (s *Server) BroadcastLog(entry *storage.LogEntry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, c := range s.clients {
+		if c.filter == nil || !c.filter.Match(entry) {
+			continue
+		}
+		if c.initializing {
+			if len(c.pending) >= cap(c.send) {
+				c.conn.Close()
+				continue
 			}
-
-			lastCheck = now
+			c.pending = append(c.pending, entry)
+		} else {
+			c.enqueue(entry)
 		}
 	}
 }
