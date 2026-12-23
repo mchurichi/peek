@@ -12,6 +12,7 @@ These instructions follow [Effective Go](https://go.dev/doc/effective_go) and id
 - CLI entry point in `cmd/peek/main.go`
 - Public packages in `pkg/` (parser, query, storage, server)
 - Internal packages in `internal/` (`config`, `follow` for file reconciliation/framing/recovery, and `ingest` for shared parsing, storage and post-commit publication)
+- Test-only component benchmarks and versioned fixture checks live in `internal/benchmark/`. See `docs/README.md#component-benchmarks` for commands and measurement scope.
 - Follow the issue-first and same-PR documentation review requirements in `AGENTS.md`; update affected README, developer documentation and agent instructions when behaviour, architecture or conventions change.
 
 ## Formatting
