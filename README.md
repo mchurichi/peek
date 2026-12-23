@@ -1,6 +1,6 @@
 # Peek
 
-[![CI](https://github.com/mchurichi/peek/actions/workflows/ci-build-test.yml/badge.svg?branch=main)](https://github.com/mchurichi/peek/actions/workflows/ci-build-test.yml?query=branch%3Amain)
+[![Main CI](https://github.com/mchurichi/peek/actions/workflows/release-create-tag-from-merged-pr-label.yml/badge.svg?branch=main)](https://github.com/mchurichi/peek/actions/workflows/release-create-tag-from-merged-pr-label.yml?query=branch%3Amain)
 
 A minimalist, dev-first CLI log collector and web UI. Pipe logs into `peek`, store them locally, and query them through a real-time web dashboard.
 
