@@ -4,34 +4,19 @@ This folder contains deeper documentation for Peek.
 
 ## Architecture
 
+```text
+                    Peek (single Go process)
+ stdin scanner ────┐
+                   ├── internal/ingest ── BadgerDB (~/.peek/db)
+ local files ──────┘       │                  ↕
+ internal/follow           └──── post-commit publication
+         │                                  │
+         └── GET /sources      Embedded HTTP server + web UI
+                               GET /health, /stats, /fields
+                               POST /query, WS /logs
 ```
-┌──────────────────────────────────────────────────┐
-│  cat app.log | peek              (single process) │
-│  Collect + Embedded Server                        │
-├──────────────────┬───────────────────────────────┤
-│  stdin → Parser  │  Embedded HTTP Server         │
-│  ├─ JSON/logfmt  │  localhost:8080               │
-│  ├─ Validate     │  ├─ GET /health               │
-│  └─ Store ───────┼──├─ WS /logs (real-time push) │
-│                  │  ├─ POST /query               │
-│                  │  ├─ GET /stats                │
-│                  │  └─ Web UI                    │
-└──────────────────┴───────────────────────────────┘
-                   │
-                   ↓
-        ┌──────────────────────┐
-        │ Badger Database      │
-        │ ~/.peek/db           │
-        │ Retention enforced   │
-        └──────────────────────┘
-                   ↑
-                   │
-        ┌──────────────────────┐
-        │ peek                 │
-        │ (standalone mode)    │
-        │ Browse collected logs│
-        └──────────────────────┘
-```
+
+Standalone mode without configured inputs browses the same database. Use `peek --no-follow` to suppress configured file inputs. No external server is required.
 
 ## File recovery
 
@@ -159,10 +144,11 @@ WebSocket endpoint for real-time log streaming
 
 ## Performance
 
-- **Collect**: 1K+ logs/sec
-- **Query**: 100K logs in <500ms
-- **Storage**: Efficient compression with BadgerDB
-- **Binary**: <20MB
+No reproducible throughput, latency, resource-use or capacity benchmarks are published yet. Performance depends on the input format, hardware, storage, retention, query selectivity and concurrent ingestion. Do not treat prior informal figures as guarantees.
+
+- BadgerDB provides local compressed storage.
+- Both `/health` and `/stats` call `GetStats`, which scans and decodes stored log entries; these are not constant-time readiness probes. For measurement, use a lightweight listener check and separately measure query readiness and file-source activation.
+- Measure release archive and executable sizes from the relevant build rather than assuming a fixed size.
 
 ## Linux Installer Script
 
@@ -232,7 +218,7 @@ cat /tmp/peek-sample.log | go run ./cmd/peek --all --no-browser
 
 Every PR and the main release workflow run the existing Linux build, vet, Go race tests, release-helper tests and Chromium E2E tests. A parallel native matrix runs build, vet and all Go tests on `windows-latest` and `macos-26-intel`. Intel tests Darwin filesystem and runtime behaviour; it does not replace ARM64 execution tests. Release builds still compile both architectures. Keep test timeouts bounded and fix portability failures rather than silently skipping them.
 
-Before starting new Peek implementation, bug fixes or CI changes, open or identify an issue with explicit acceptance criteria. Link the PR to the issue (e.g. `Closes #81`) and verify those criteria before merge.
+Before starting new Peek implementation, bug fixes, CI or documentation changes, open or identify an issue with explicit acceptance criteria. Link the PR to the issue (e.g. `Closes #81`) and verify those criteria before merge. Review the documentation and agent instructions for every PR; update affected files in the same PR, or explicitly note why no documentation change is needed.
 
 ## Release Automation
 
@@ -242,9 +228,11 @@ Peek uses label-driven release automation in GitHub Actions:
 - A read-only pull-request check validates exactly one label and shows the bump suggestion in its job summary. A separate, non-required workflow posts the suggestion comment from trusted default-branch code after validation finishes. It does not load pull-request code or artifacts. CI also runs `node --test .github/scripts/release-pr-comment.test.cjs` to cover the comment handler and label rules.
 - Recommended Conventional Commit types for PR titles/commits: `feat`, `fix`, `docs`, `chore`, `refactor`, `test`, `perf`, `ci`, `build`, `style`, `revert` (optionally with scope, and `!` for breaking changes).
 - Suggestion priority is:
-  1. PR title conventional prefix (`feat:`, `feat!:`, `fix:`, `perf:`, `refactor:`, `revert:`) or `BREAKING CHANGE` marker
-  2. Conventional commit messages in the PR
-  3. Default to `skip-release`
+  1. Authenticated `dependabot[bot]` PRs with recognised ecosystem branches use the defaults aligned with `.github/dependabot.yml`: `go_modules` → `release:patch`; `npm_and_yarn` and `github_actions` → `skip-release`.
+  2. Other PRs use the conventional PR title, then a `BREAKING CHANGE:` marker in the PR body when no title signal exists.
+  3. Conventional commit messages in the PR (highest inferred bump).
+  4. Default to `skip-release`.
+- Suggestions are advisory; the selected release label determines the release.
 - Merged PRs to `main` auto-create a SemVer tag unless `skip-release` is selected.
 - Tag pushes (`v*.*.*`) trigger GoReleaser to publish GitHub Releases with multi-platform binaries and checksums.
 

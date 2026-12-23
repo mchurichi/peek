@@ -11,8 +11,8 @@ These instructions follow [Effective Go](https://go.dev/doc/effective_go) and id
 
 - CLI entry point in `cmd/peek/main.go`
 - Public packages in `pkg/` (parser, query, storage, server)
-- Internal packages in `internal/` (config, web)
-- Do not introduce new top-level directories without updating AGENTS.md
+- Internal packages in `internal/` (`config`, `follow` for file reconciliation/framing/recovery, and `ingest` for shared parsing, storage and post-commit publication)
+- Follow the issue-first and same-PR documentation review requirements in `AGENTS.md`; update affected README, developer documentation and agent instructions when behaviour, architecture or conventions change.
 
 ## Formatting
 
@@ -79,8 +79,8 @@ These instructions follow [Effective Go](https://go.dev/doc/effective_go) and id
 
 - Prefer channels for coordination; use mutexes only for simple shared counters or state where channels are overkill
 - "Do not communicate by sharing memory; instead, share memory by communicating"
-- Storage methods use `sync.RWMutex` — take `RLock` for reads, `Lock` for writes
-- Never hold a lock across a BadgerDB transaction callback — acquire inside the callback or before entering
+- Use the existing `sync.RWMutex` for shared storage lifecycle and counters; use Badger transactions for atomic data updates.
+- Keep lock ownership explicit and consistent with existing storage lifecycle rules. Avoid holding locks over long scans when a safe database reference can be copied first.
 - WebSocket broadcast uses a channel-based worker, not direct writes from handlers
 - Use buffered channels as semaphores to limit concurrency
 - Launch goroutines only when the caller has a way to observe completion (channel, `sync.WaitGroup`, or context)
@@ -88,7 +88,8 @@ These instructions follow [Effective Go](https://go.dev/doc/effective_go) and id
 ## Storage (BadgerDB)
 
 - Primary key format: `log:{timestamp_nano}:{id}` — time-range optimizations depend on this; do not change
-- All values are JSON-serialized `LogEntry` structs
+- `log:` values are JSON-serialized `LogEntry` structs; `follow:v1:<absolute path>` holds a versioned source snapshot. Never include checkpoint metadata in log scans, retention or ordinary cleaning.
+- File following must compare and commit the previous snapshot, accepted records and next byte boundary atomically in a synced transaction. Publish after commit; retry from durable progress on ambiguity. Preserve generation identity, explicit rejections and gap diagnostics. Do not infer progress from event timestamps or descriptor offsets. See `docs/README.md#file-recovery`.
 - Use `t.TempDir()` for BadgerDB paths in tests — automatic cleanup, no collisions
 - Run `db.RunValueLogGC(0.5)` after bulk deletes to reclaim disk space
 
@@ -96,7 +97,7 @@ These instructions follow [Effective Go](https://go.dev/doc/effective_go) and id
 
 - All query filters implement the `Filter` interface: `Match(*LogEntry) bool`
 - New query features must add a struct implementing `Filter` in `pkg/query/`
-- Field resolution maps `level` → `entry.Level`, `message` → `entry.Message`, `timestamp` → `entry.Timestamp`; everything else checks `entry.Fields`
+- Field resolution handles the core fields and uses `LogEntry.QueryField`/`QueryFields` for application and source fields. Preserve the `@source.*` metadata namespace and `@fields.` escaping for literal collisions.
 
 ## Embedded Assets
 
@@ -108,7 +109,8 @@ These instructions follow [Effective Go](https://go.dev/doc/effective_go) and id
 - Standard `*_test.go` files alongside source
 - Table-driven tests where applicable
 - No external test dependencies — stdlib `testing` package only
-- Run: `go test ./... -race -count=1`
+- Run `mise exec -- go test -race -count=1 ./...` and `mise exec -- go vet ./...` locally; exercise recovery with `mise exec -- go test -count=10 ./internal/follow` when relevant.
+- CI runs Linux race tests and native Go build, vet and unit tests on Windows and Intel macOS. Keep filesystem and signal tests portable, use production share-delete semantics on Windows and bounded waits. Use deterministic scheduler time and real temporary files for recovery tests. Do not silently skip failures; explain genuinely OS-specific cases.
 
 ## Comments & Documentation
 
