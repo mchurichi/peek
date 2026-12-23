@@ -1,6 +1,6 @@
 ---
 description: 'JavaScript conventions for peek — VanJS web UI and Playwright E2E tests'
-applyTo: '**/*.js,**/*.mjs,**/index.html'
+applyTo: '**/*.js,**/*.mjs,**/*.cjs,**/index.html'
 ---
 
 # JavaScript Instructions for Peek
@@ -9,7 +9,7 @@ applyTo: '**/*.js,**/*.mjs,**/index.html'
 
 ### Framework
 
-- VanJS loaded from CDN — zero JS dependencies, no npm packages, no build tools, no bundlers in the UI
+- VanJS is bundled in the binary (`pkg/server/van.min.js`, served from `/van.min.js`). No CDN, external runtime JS packages, build tools or bundlers in the UI.
 - All UI code lives inline in `<script>` tags inside the HTML file
 - The single UI source of truth is `pkg/server/index.html`, embedded via `//go:embed`
 
@@ -47,33 +47,32 @@ applyTo: '**/*.js,**/*.mjs,**/index.html'
 
 ## E2E Tests (e2e/)
 
-### Framework
+### Framework and pattern
 
-- Raw Playwright scripts (Node.js) — no test runner (no Jest, Mocha, etc.)
-- Import shared helpers from `e2e/helpers.mjs`
+- Playwright Test (`@playwright/test`) with Chromium; configuration lives in `playwright.config.mjs`.
+- Use `test` and `expect` from `@playwright/test`, browser fixtures and shared helpers from `e2e/helpers.mjs`.
+- Follow existing specs: per-spec lifecycle hooks with isolated server and database, or per-test cleanup for specialised lifecycle scenarios (see `e2e/follow.spec.mjs`).
+- Use `portForTestFile(testInfo)`: base `9997` (override `PEEK_E2E_BASE_PORT`) + worker index * 100 + file offset. Never hard-code a shared port.
+- Prefer locator assertions and bounded polling rather than fixed sleeps. Clean up only your own processes and test data even on failure.
+- Screenshots: `/tmp/peek-test-*.png`; CI retains Playwright failure artifacts.
 
-### Test Pattern
+### Commands
 
-```javascript
-import { startServer, assert, printSummary } from './helpers.mjs'
-
-const server = await startServer(9997)
-const browser = await chromium.launch()
-// ... assertions ...
-printSummary()
-process.exit(failed > 0 ? 1 : 0)
+```bash
+mise exec -- npm run test:e2e
+mise exec -- ./e2e/run.sh --headless --parallel 3
+mise exec -- npx playwright test e2e/table.spec.mjs
 ```
 
-### Conventions
+The wrapper delegates to Playwright Test. Do not run specs as standalone Node scripts. Linux CI runs the browser suite; Windows and Intel macOS run the native Go suite.
 
-- Test port: `9997` (never `8080` — avoid colliding with dev instances)
-- Use `assert(label, condition, detail)` helper — not Node's `assert` module
-- Screenshots go to `/tmp/peek-test-*.png`
-- Each spec file is self-contained and runs independently via `node e2e/<name>.spec.mjs`
-- All specs run sequentially via `./e2e/run.sh`
-- Clean up server processes between specs — `pkill` on the test port
+### New UI features need E2E tests
 
-### New UI Features Need E2E Tests
+- Every user-visible UI feature must have at least one E2E assertion.
+- Preserve scroll position, safe field filtering (including escaped source metadata) and existing UI preferences.
+- Follow the issue-first and documentation review rules in `AGENTS.md`. Update affected user documentation and applicable agent instructions in the same PR.
 
-- Every user-visible UI feature must have at least one E2E assertion
-- Follow the existing spec file pattern (startServer → browser → assert → printSummary)
+## Release automation scripts (.github/scripts/)
+
+- Keep ecosystem suggestion defaults aligned with `.github/dependabot.yml` and retain the trusted-workflow boundary described in `docs/README.md`.
+- Test changes with `mise exec -- node --test .github/scripts/release-pr-comment.test.cjs`.
