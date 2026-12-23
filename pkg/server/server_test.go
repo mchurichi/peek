@@ -213,7 +213,7 @@ func TestStaticHandlers(t *testing.T) {
 	}
 }
 
-func TestStartBroadcastWorkerSendsNewEntries(t *testing.T) {
+func TestPostCommitBroadcastAcceptsHistoricalEntries(t *testing.T) {
 	db := newTestStorage(t)
 	s := NewServer(db, nil)
 
@@ -227,14 +227,12 @@ func TestStartBroadcastWorkerSendsNewEntries(t *testing.T) {
 	s.clients[nil] = c
 	s.mu.Unlock()
 
-	s.StartBroadcastWorker()
-	time.Sleep(120 * time.Millisecond)
-	storeLog(t, db, "late", "INFO", "late log", time.Now().UTC(), map[string]interface{}{})
+	s.BroadcastLog(&storage.LogEntry{ID: "late", Timestamp: time.Unix(1, 0)})
 
 	select {
 	case <-c.send:
 	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for broadcast worker message")
+		t.Fatalf("timed out waiting for committed entry")
 	}
 
 	close(c.done)

@@ -27,6 +27,7 @@ type BadgerStorage struct {
 	cleanupInterval int
 	cleanupChan     chan struct{}
 	doneChan        chan struct{}
+	workers         sync.WaitGroup
 }
 
 // CompactionResult describes a compaction run.
@@ -64,11 +65,6 @@ func NewBadgerStorage(cfg Config) (*BadgerStorage, error) {
 		return nil, fmt.Errorf("failed to open badger db: %w", err)
 	}
 
-	// Run value log garbage collection in background
-	go func() {
-		db.RunValueLogGC(0.5)
-	}()
-
 	s := &BadgerStorage{
 		db:              db,
 		retentionSize:   cfg.RetentionSize,
@@ -80,22 +76,28 @@ func NewBadgerStorage(cfg Config) (*BadgerStorage, error) {
 
 	// Run initial cleanup
 	if err := s.enforceRetention(); err != nil {
+		db.Close()
 		return nil, fmt.Errorf("failed to enforce retention: %w", err)
 	}
 
 	// Start background cleanup worker
-	go s.cleanupWorker()
+	s.workers.Go(s.cleanupWorker)
+	s.workers.Go(func() { _ = db.RunValueLogGC(0.5) })
 
 	return s, nil
 }
 
 // Store saves a log entry
 func (s *BadgerStorage) Store(entry *LogEntry) error {
-	s.mu.Lock()
-	s.writeCount++
-	shouldCleanup := s.writeCount%s.cleanupInterval == 0
-	s.mu.Unlock()
+	err := s.db.Update(func(tx *badger.Txn) error { return putEntry(tx, entry) })
+	if err != nil {
+		return fmt.Errorf("failed to store entry: %w", err)
+	}
+	s.afterCommit(1)
+	return nil
+}
 
+func putEntry(tx *badger.Txn, entry *LogEntry) error {
 	// Generate key: log:{timestamp}:{id}
 	key := fmt.Sprintf("%s%d:%s", logPrefix, entry.Timestamp.UnixNano(), entry.ID)
 
@@ -105,21 +107,15 @@ func (s *BadgerStorage) Store(entry *LogEntry) error {
 		return fmt.Errorf("failed to serialize entry: %w", err)
 	}
 
-	// Store in Badger
-	err = s.db.Update(func(txn *badger.Txn) error {
-		// Store main entry
-		if err := txn.Set([]byte(key), data); err != nil {
-			return err
-		}
+	return tx.Set([]byte(key), data)
+}
 
-		return nil
-	})
-
-	if err != nil {
-		return fmt.Errorf("failed to store entry: %w", err)
-	}
-
-	// Periodically run cleanup
+func (s *BadgerStorage) afterCommit(count int) {
+	s.mu.Lock()
+	before := s.writeCount
+	s.writeCount += count
+	shouldCleanup := before/s.cleanupInterval != s.writeCount/s.cleanupInterval
+	s.mu.Unlock()
 	if shouldCleanup {
 		// Use a channel to prevent multiple concurrent cleanups
 		select {
@@ -130,7 +126,6 @@ func (s *BadgerStorage) Store(entry *LogEntry) error {
 		}
 	}
 
-	return nil
 }
 
 // Query retrieves log entries based on filters
@@ -627,6 +622,7 @@ func (s *BadgerStorage) GetDBPath() string {
 // Close closes the database
 func (s *BadgerStorage) Close() error {
 	close(s.doneChan)
+	s.workers.Wait()
 	return s.db.Close()
 }
 
@@ -776,11 +772,15 @@ func (s *BadgerStorage) GetFields(start, end time.Time) ([]FieldInfo, error) {
 					fieldValues["level"][entry.Level]++
 				}
 				// Dynamic fields
-				for k, v := range entry.Fields {
+				for k, v := range entry.QueryFields() {
 					if fieldValues[k] == nil {
 						fieldValues[k] = make(map[string]int)
 					}
-					fieldValues[k][fmt.Sprintf("%v", v)]++
+					// Byte offsets are high-cardinality. Advertise their names
+					// without accumulating a value for every record in storage.
+					if k != "@source.offset" && k != "@source.end" {
+						fieldValues[k][fmt.Sprintf("%v", v)]++
+					}
 				}
 				return nil
 			})

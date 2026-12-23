@@ -3,8 +3,10 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -16,7 +18,8 @@ import (
 	"time"
 
 	"github.com/mchurichi/peek/internal/config"
-	"github.com/mchurichi/peek/pkg/parser"
+	"github.com/mchurichi/peek/internal/follow"
+	"github.com/mchurichi/peek/internal/ingest"
 	"github.com/mchurichi/peek/pkg/server"
 	"github.com/mchurichi/peek/pkg/storage"
 )
@@ -58,7 +61,19 @@ func main() {
 	all := flag.Bool("all", false, "Show all historic logs (collect mode only)")
 	help := flag.Bool("help", false, "Show help")
 
+	var paths []string
+	flag.Func("follow", "Local file or glob (repeatable)", func(p string) error {
+		if p == "" {
+			return errors.New("empty follow path")
+		}
+		paths = append(paths, expandPath(p))
+		return nil
+	})
+	fromStart := flag.Bool("from-start", false, "Read new file inputs from byte zero")
+	noFollow := flag.Bool("no-follow", false, "Disable configured file inputs")
 	flag.Parse()
+	set := map[string]bool{}
+	flag.Visit(func(f *flag.Flag) { set[f.Name] = true })
 
 	if *help {
 		printHelp()
@@ -66,12 +81,6 @@ func main() {
 	}
 	if err := validateNoPositionalArgs(flag.Args()); err != nil {
 		log.Fatalf("%v (use --help)", err)
-	}
-
-	// Determine mode based on stdin.
-	mode := "server" // Default mode (browse stored logs)
-	if isStdinPiped() {
-		mode = "collect"
 	}
 
 	// Load configuration
@@ -87,10 +96,10 @@ func main() {
 	if *retentionSize != "" {
 		cfg.Storage.RetentionSize = *retentionSize
 	}
-	if *retentionDays > 0 {
+	if set["retention-days"] {
 		cfg.Storage.RetentionDays = *retentionDays
 	}
-	if *format != "auto" {
+	if set["format"] {
 		cfg.Parsing.Format = *format
 	}
 	if *port > 0 {
@@ -101,7 +110,27 @@ func main() {
 	}
 
 	// Execute based on mode
-	if mode == "collect" {
+	if *noFollow && len(paths) > 0 {
+		log.Fatal("--no-follow conflicts with --follow")
+	}
+	if *noFollow {
+		cfg.Follow.Paths = nil
+	}
+	if len(paths) > 0 {
+		cfg.Follow.Paths = paths
+	}
+	if set["from-start"] {
+		if len(cfg.Follow.Paths) == 0 {
+			log.Fatal("--from-start requires file inputs")
+		}
+		cfg.Follow.FromStart = *fromStart
+	}
+	switch cfg.Parsing.Format {
+	case "auto", "logfmt", "json":
+	default:
+		log.Fatal("invalid format")
+	}
+	if isStdinPiped() || len(cfg.Follow.Paths) > 0 {
 		if err := runCollectMode(cfg, *all); err != nil {
 			log.Fatalf("Collect mode error: %v", err)
 		}
@@ -120,9 +149,14 @@ USAGE:
     cat app.log | peek [OPTIONS]         Collect logs from stdin (+ embedded web UI)
     peek [OPTIONS]                       Start web UI (browse previously collected logs)
     peek db stats                        Show database info
+    peek --follow FILE [--follow GLOB]   Follow local files and browse history
+    peek db reset-source --path FILE --force   Forget one checkpoint (keeps logs)
     peek db clean [OPTIONS]              Delete logs from database
 
 COLLECT OPTIONS:
+    --follow PATH          File or quoted glob (repeatable, replaces configured paths)
+    --from-start           Start new inputs at byte zero (default EOF, checkpoints win)
+    --no-follow            Ignore configured file inputs
     --all                  Show all historic logs alongside new ones (default: only current session)
     --config FILE          Path to config file (default: ~/.peek/config.toml)
     --db-path PATH         Database path (default: ~/.peek/db)
@@ -176,8 +210,8 @@ func printVersion() {
 }
 
 func isStdinPiped() bool {
-	stat, _ := os.Stdin.Stat()
-	return (stat.Mode() & os.ModeCharDevice) == 0
+	stat, err := os.Stdin.Stat()
+	return err == nil && (stat.Mode()&os.ModeCharDevice) == 0
 }
 
 func validateNoPositionalArgs(args []string) error {
@@ -189,12 +223,14 @@ func validateNoPositionalArgs(args []string) error {
 
 func runDbCommand(args []string) error {
 	if len(args) == 0 {
-		fmt.Println("Usage: peek db [stats|clean]")
+		fmt.Println("Usage: peek db [stats|clean|reset-source]")
 		return fmt.Errorf("missing db subcommand")
 	}
 
 	subcommand := args[0]
 	switch subcommand {
+	case "reset-source":
+		return resetSource(args[1:])
 	case "stats":
 		return runDbStats(args[1:])
 	case "clean":
@@ -368,6 +404,7 @@ func runDbClean(args []string) error {
 		}
 	}
 
+	fmt.Println("File checkpoints preserved.")
 	fmt.Printf("Deleted %d entries.\n", deleted)
 
 	// Compact database until there is no more reclaimable value-log data.
@@ -422,168 +459,168 @@ func parseDuration(s string) (time.Duration, error) {
 	return time.ParseDuration(s)
 }
 
-func runCollectMode(cfg *config.Config, showAll bool) error {
-	log.Println("Starting collect mode...")
-
-	// Initialize storage (single instance shared with embedded server)
-	storageCfg := storage.Config{
-		DBPath:        expandPath(cfg.Storage.DBPath),
-		RetentionSize: cfg.GetRetentionSizeBytes(),
-		RetentionDays: cfg.Storage.RetentionDays,
+func resetSource(args []string) error {
+	fs := flag.NewFlagSet("db reset-source", flag.ContinueOnError)
+	cfgPath := fs.String("config", "~/.peek/config.toml", "Configuration")
+	path := fs.String("path", "", "Exact primary file path")
+	dbPath := fs.String("db-path", "", "Database path")
+	force := fs.Bool("force", false, "Confirm reset, preserving stored logs")
+	if err := fs.Parse(args); err != nil {
+		return err
 	}
-
-	db, err := storage.NewBadgerStorage(storageCfg)
+	if !*force || *path == "" || fs.NArg() != 0 {
+		return errors.New("use db reset-source --path FILE --force to forget one checkpoint (re-import can duplicate logs)")
+	}
+	cfg, err := config.Load(*cfgPath)
 	if err != nil {
-		return fmt.Errorf("failed to initialize storage: %w", err)
+		return err
+	}
+	if *dbPath != "" {
+		cfg.Storage.DBPath = *dbPath
+	}
+	abs, err := filepath.Abs(expandPath(*path))
+	if err != nil {
+		return err
+	}
+	db, err := storage.NewBadgerStorage(storage.Config{DBPath: expandPath(cfg.Storage.DBPath)})
+	if err != nil {
+		return err
 	}
 	defer db.Close()
-
-	// Record start time for fresh mode
-	var startTime *time.Time
-	if !showAll {
-		// For fresh mode, use the newest entry's timestamp as the baseline
-		// Only show logs newer than what's already in the database
-		_, newest, err := db.GetOldestNewest()
-		if err == nil && !newest.IsZero() {
-			// Use newest timestamp as baseline (logs must be newer than this)
-			baseline := newest.Add(1 * time.Nanosecond)
-			startTime = &baseline
-			log.Printf("Fresh mode: showing logs newer than %s", newest.Format(time.RFC3339))
-		} else {
-			// Database is empty, show all logs (no filter)
-			log.Println("Fresh mode: showing all logs (database is empty)")
-		}
-	} else {
-		log.Println("Showing all historic logs alongside new ones")
+	if err = db.ResetSource(abs); err != nil {
+		return err
 	}
-
-	// Start embedded server for real-time viewing
-	srv := server.NewServer(db, startTime)
-	srv.StartBroadcastWorker()
-
-	go func() {
-		if err := srv.Start(cfg.Server.Port); err != nil {
-			log.Printf("Server error: %v", err)
-		}
-	}()
-
-	if cfg.Server.AutoOpenBrowser {
-		url := fmt.Sprintf("http://localhost:%d", cfg.Server.Port)
-		go openBrowser(url)
-	}
-
-	log.Printf("Web UI available at http://localhost:%d", cfg.Server.Port)
-
-	// Initialize parser
-	detector := parser.NewDetector()
-
-	// Read from stdin line by line
-	scanner := bufio.NewScanner(os.Stdin)
-	count := 0
-
-	for scanner.Scan() {
-		line := scanner.Text()
-		if line == "" {
-			continue
-		}
-
-		// Parse log entry
-		entry, err := detector.ParseWithFormat(line, cfg.Parsing.Format)
-		if err != nil {
-			log.Printf("Warning: Failed to parse line: %v", err)
-			continue
-		}
-
-		// Store entry
-		if err := db.Store(entry); err != nil {
-			log.Printf("Warning: Failed to store entry: %v", err)
-			continue
-		}
-
-		// Broadcast to connected WebSocket clients in real time
-		srv.BroadcastLog(entry)
-
-		count++
-		if count%1000 == 0 {
-			log.Printf("Collected %d log entries", count)
-		}
-	}
-
-	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("error reading stdin: %w", err)
-	}
-
-	// Sync database before closing
-	log.Println("Syncing database...")
-	if err := db.Sync(); err != nil {
-		log.Printf("Warning: Failed to sync database: %v", err)
-	}
-
-	log.Printf("Collection complete. Total entries: %d", count)
-	log.Printf("Server still running at http://localhost:%d — press Ctrl+C to exit", cfg.Server.Port)
-
-	// Keep server alive after stdin closes so user can still browse logs
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
-	<-sigChan
-	signal.Stop(sigChan)
-	log.Println("Shutting down...")
-	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	srv.Shutdown(shutCtx)
+	fmt.Println("Checkpoint removed. Existing logs preserved. Use --from-start on next follow to re-import.")
 	return nil
 }
 
-func runServerMode(cfg *config.Config) error {
-	log.Println("Starting server mode...")
+func runCollectMode(cfg *config.Config, showAll bool) error {
+	return run(cfg, isStdinPiped(), showAll || len(cfg.Follow.Paths) > 0)
+}
 
-	// Initialize storage
-	storageCfg := storage.Config{
-		DBPath:        expandPath(cfg.Storage.DBPath),
-		RetentionSize: cfg.GetRetentionSizeBytes(),
-		RetentionDays: cfg.Storage.RetentionDays,
-	}
+func runServerMode(cfg *config.Config) error { return run(cfg, false, true) }
 
-	db, err := storage.NewBadgerStorage(storageCfg)
+func run(cfg *config.Config, stdin, showAll bool) (result error) {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	db, err := storage.NewBadgerStorage(storage.Config{
+		DBPath: expandPath(cfg.Storage.DBPath), RetentionSize: cfg.GetRetentionSizeBytes(), RetentionDays: cfg.Storage.RetentionDays,
+	})
 	if err != nil {
-		return fmt.Errorf("failed to initialize storage: %w", err)
+		return fmt.Errorf("initialize storage: %w", err)
 	}
-	defer db.Close()
+	defer func() { result = errors.Join(result, db.Sync(), db.Close()) }()
 
-	// Initialize server
-	srv := server.NewServer(db, nil)
-
-	// Start broadcast worker for real-time updates
-	srv.StartBroadcastWorker()
-
-	// Auto-open browser
-	if cfg.Server.AutoOpenBrowser {
-		url := fmt.Sprintf("http://localhost:%d", cfg.Server.Port)
-		go openBrowser(url)
+	var startTime *time.Time
+	if !showAll {
+		_, newest, err := db.GetOldestNewest()
+		if err != nil {
+			return err
+		}
+		if !newest.IsZero() {
+			baseline := newest.Add(time.Nanosecond)
+			startTime = &baseline
+		}
 	}
-
-	// Setup graceful shutdown
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
-
-	// Start server in goroutine
-	errChan := make(chan error, 1)
-	go func() {
-		errChan <- srv.Start(cfg.Server.Port)
-	}()
-
-	// Wait for shutdown signal or error
-	select {
-	case <-sigChan:
-		signal.Stop(sigChan)
-		log.Println("Shutting down gracefully...")
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		srv.Shutdown(shutCtx)
-		return nil
-	case err := <-errChan:
+	srv := server.NewServer(db, startTime)
+	pipe := ingest.New(db, cfg.Parsing.Format, srv.BroadcastLog)
+	var manager *follow.Manager
+	if len(cfg.Follow.Paths) > 0 {
+		manager, err = follow.New(pipe, cfg.Follow.Paths, cfg.Follow.FromStart, db.GetDBPath())
+		if err != nil {
+			return err
+		}
+		srv.Sources = manager.Status
+	}
+	listener, err := srv.Listen(cfg.Server.Port)
+	if err != nil {
 		return err
 	}
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve(listener) }()
+	if cfg.Server.AutoOpenBrowser {
+		go openBrowser(fmt.Sprintf("http://localhost:%d", cfg.Server.Port))
+	}
+	var finished chan struct{}
+	if manager != nil {
+		finished = make(chan struct{})
+		go func() { defer close(finished); manager.Run(ctx) }()
+	}
+	var lines <-chan input
+	if stdin {
+		lines = scanInput(ctx, os.Stdin)
+	}
+loop:
+	for {
+		select {
+		case <-ctx.Done():
+			break loop
+		case result = <-serveErr:
+			break loop
+		case item, ok := <-lines:
+			if !ok {
+				lines = nil
+				log.Print("Stdin complete. Server still running.")
+				continue
+			}
+			if item.err != nil {
+				if manager == nil {
+					result = item.err
+					break loop
+				}
+				log.Printf("stdin: %v", item.err)
+				continue
+			}
+			if item.line == "" {
+				continue
+			}
+			e, err := pipe.Parse(item.line)
+			if err != nil {
+				log.Printf("Skipping invalid stdin line: %v", err)
+				continue
+			}
+			if err = pipe.Commit("", nil, nil, []*storage.LogEntry{e}); err != nil {
+				log.Printf("Stdin store failed: %v", err)
+			}
+		}
+	}
+	cancel()
+	if finished != nil {
+		<-finished
+	}
+	shutdown, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	srv.Shutdown(shutdown)
+	return result
+}
+
+type input struct {
+	line string
+	err  error
+}
+
+// Isolate a potentially blocking stdin read. The scanner never owns storage
+// or server resources, and cannot block shutdown waiting on an idle pipe.
+func scanInput(ctx context.Context, r io.Reader) <-chan input {
+	ch := make(chan input)
+	go func() {
+		defer close(ch)
+		scanner := bufio.NewScanner(r)
+		for scanner.Scan() {
+			select {
+			case ch <- input{line: scanner.Text()}:
+			case <-ctx.Done():
+				return
+			}
+		}
+		if err := scanner.Err(); err != nil {
+			select {
+			case ch <- input{err: err}:
+			case <-ctx.Done():
+			}
+		}
+	}()
+	return ch
 }
 
 func expandPath(path string) string {

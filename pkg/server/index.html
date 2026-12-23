@@ -2065,7 +2065,7 @@
                 if (!fi || !fi.top_values.length) return []
                 return fi.top_values
                     .filter(v => String(v).toLowerCase().startsWith(partial))
-                    .map(v => ({text: String(v), insert: ctx.field + ':' + String(v), replaceFrom: ctx.start}))
+                    .map(v => ({text: String(v), insert: ctx.field + ':' + (ctx.field.startsWith('@source.') ? JSON.stringify(String(v)) : String(v)), replaceFrom: ctx.start}))
             }
             const fieldSugs = fields
                 .filter(f => f.name.toLowerCase().startsWith(partial))
@@ -2598,9 +2598,21 @@
             )
         }
 
+        function queryFields(entry) {
+            const fields = Object.create(null)
+            for (const [key, value] of Object.entries(entry.fields || {})) {
+                const name = /^@(source|fields)\./.test(key) ? '@fields.' + key : key
+                fields[name] = value
+            }
+            for (const [key, value] of Object.entries(entry.source || {})) {
+                fields['@source.' + key] = value
+            }
+            return fields
+        }
+
         // Fields grid inside expanded detail row
         function FieldsTable(entry) {
-            const fields = entry.fields
+            const fields = queryFields(entry)
             const hasFields = fields && Object.keys(fields).length > 0
 
             if (!hasFields) {
@@ -2734,7 +2746,7 @@
 
             // Pinned columns
             for (const col of pinned.val) {
-                const val = entry.fields?.[col] != null ? String(entry.fields[col]) : ""
+                const val = String(queryFields(entry)[col] ?? "")
                 van.add(mainRow, div({class: "pinned-val", title: col, onclick: toggleExpand}, val))
             }
 
