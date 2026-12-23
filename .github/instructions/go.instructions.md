@@ -111,6 +111,7 @@ These instructions follow [Effective Go](https://go.dev/doc/effective_go) and id
 - Table-driven tests where applicable
 - No external test dependencies — stdlib `testing` package only
 - Run `mise exec -- go test -race -count=1 ./...` and `mise exec -- go vet ./...` locally; exercise recovery with `mise exec -- go test -count=10 ./internal/follow` when relevant.
+- Keep the Linux component benchmark workflow independent of correctness and release jobs. Check the sample summary when adding benchmarks and keep the documented workload in `docs/README.md#benchmark-artifacts` current.
 - CI runs Linux race tests and native Go build, vet and unit tests on Windows and Intel macOS. Keep filesystem and signal tests portable, use production share-delete semantics on Windows and bounded waits. Use deterministic scheduler time and real temporary files for recovery tests. Do not silently skip failures; explain genuinely OS-specific cases.
 
 ## Comments & Documentation

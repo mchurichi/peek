@@ -1,0 +1,97 @@
+name: "CI: Component benchmarks"
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  components:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    defaults:
+      run:
+        shell: bash
+    env:
+      REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.REVISION }}
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Measure components
+        timeout-minutes: 5
+        run: |
+          results="$RUNNER_TEMP/component-results"
+          mkdir "$results"
+          TMPDIR=$(mktemp -d "$RUNNER_TEMP/peek-bench.XXXXXXXX")
+          export TMPDIR
+          GOMAXPROCS=$(nproc)
+          export GOMAXPROCS
+          {
+            echo "revision=$(git rev-parse HEAD)"
+            echo "runner=$RUNNER_OS/$RUNNER_ARCH image=$ImageOS/$ImageVersion"
+            uname -srmo
+            go version
+            grep -m1 'model name' /proc/cpuinfo
+            echo "available_cpus=$(nproc) GOMAXPROCS=$GOMAXPROCS"
+            echo "TMPDIR=$TMPDIR"
+            findmnt -T "$TMPDIR" -o SOURCE,FSTYPE,TARGET
+            echo "Hosted runner. Physical storage and cache warmth uncontrolled."
+            echo "3 repetitions, 500ms calibration target, race disabled."
+          } | tee "$results/metadata.txt"
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          if [[ $(findmnt -n -T "$TMPDIR" -o SOURCE) != /dev/* ]]; then
+            echo "::error::Expected a device-backed benchmark volume"
+            exit 1
+          fi
+          go test -run '^$' -bench . -benchmem -count=3 -benchtime=500ms ./internal/benchmark 2>&1 | tee "$results/bench.txt"
+
+      - name: Summarize medians
+        if: always()
+        run: |
+          cd "$RUNNER_TEMP/component-results"
+          python3 -I - <<'PY' | tee summary.md >> "$GITHUB_STEP_SUMMARY"
+          import os
+          from pathlib import Path
+          from statistics import median
+
+          print(f"### Component benchmarks · `{os.environ['REVISION']}`")
+          print("Hosted Linux runner. Informational medians of three runs. See metadata before comparing.\n")
+          samples = {}
+          raw = Path("bench.txt")
+          if raw.exists():
+              for line in raw.read_text().splitlines():
+                  fields = line.split()
+                  if line.startswith("Benchmark") and fields[3::2] == ["ns/op", "B/op", "allocs/op"]:
+                      name = fields[0].removeprefix("Benchmark").rsplit("-", 1)[0]
+                      samples.setdefault(name, []).append(tuple(map(float, fields[2::2])))
+
+          print("| Component | ns/op | B/op | allocs/op |")
+          print("|---|---:|---:|---:|")
+          for name, rows in samples.items():
+              if len(rows) == 3:
+                  ns, size, allocs = map(median, zip(*rows))
+                  print(f"| {name} | {ns:,} | {size:,.0f} | {allocs:,.0f} |")
+          if len(samples) < 12 or any(len(rows) != 3 for rows in samples.values()):
+              print("\n**Incomplete measurements.** Check the execution log and available output.")
+              raise SystemExit(1)
+          PY
+
+      - name: Save benchmark output
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: components-${{ env.REVISION }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/component-results/
+          retention-days: 30
+          if-no-files-found: warn

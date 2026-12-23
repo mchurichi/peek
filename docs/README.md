@@ -171,6 +171,27 @@ Read ns/op, B/op and allocs/op per named operation. Setup and fixture checks run
 
 For comparisons use a quiet Linux amd64 host (suggested reference: four cores, 8 GiB RAM, local SSD). Record revision, Go version, CPU, GOMAXPROCS, resource limits, filesystem and cache conditions. Keep them fixed across repeated runs. Treat short smoke timings as execution checks only.
 
+### Benchmark artifacts
+
+The independent **CI: Component benchmarks** workflow runs on PR heads targeting main and on pushes to main. Linux runs all 12 benchmarks without the race detector. Each of three repetitions calibrates to a 500 ms target per operation type. The measurement step has five minutes within an eight-minute job. Execution errors or incomplete measurements fail that job. Neither timing thresholds nor a dependency from the release or correctness workflows are configured.
+
+To reproduce on Linux, start in the repository root on a device-backed filesystem. This command gives Go a fresh scratch directory on that volume. Go removes its temporary databases and the subshell removes the empty directory on exit.
+
+```bash
+(
+  set -e
+  TMPDIR=$(mktemp -d "$PWD/peek-bench.XXXXXXXX")
+  export TMPDIR
+  trap 'rmdir "$TMPDIR"' EXIT
+  findmnt -T "$TMPDIR" -o SOURCE,FSTYPE,TARGET
+  GOMAXPROCS=$(nproc) mise exec -- go test -run '^$' -bench . -benchmem -count=3 -benchtime=500ms ./internal/benchmark
+)
+```
+
+Open **Actions → CI: Component benchmarks → run → Summary** for medians. Under **Artifacts**, download `components-<commit>-<run-id>-<attempt>` within 30 days. Extract each revision separately. Check `metadata.txt` for the checkout SHA, Go version, runner image, CPU count, GOMAXPROCS and scratch mount. Compare the same rows in `summary.md` and inspect all three samples in `bench.txt` for spread. Failed runs retain available output when the upload step can run.
+
+The job checks that the scratch mount has a device source. Physical storage, cache warmth and host contention can still vary. Treat these measurements as a reference for that run and reproduce suspected regressions on matched hardware before drawing conclusions.
+
 ## Linux Installer Script
 
 `scripts/get-peek.sh` provides Linux install/uninstall for release artifacts published on GitHub Releases.

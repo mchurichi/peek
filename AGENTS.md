@@ -90,6 +90,7 @@ e2e/ui-prefs.spec.mjs      Persistent UI preferences (columns, widths, time pres
 e2e/lucene-query.spec.mjs  Lucene query features: existence (field:*), regex, FTS, +/-, wildcard
 e2e/screenshot.mjs         Screenshot generator with realistic data
 e2e/loggen.mjs             Manual test-data log generator (json/logfmt/mixed)
+.github/workflows/ci-component-benchmarks.yml   Independent Linux PR and main measurements (see docs/README.md#benchmark-artifacts)
 .github/workflows/ci-build-test.yml   CI pipeline (Linux race/E2E and Windows/Intel macOS native build, vet, tests)
 .github/actions/compute-release-context/action.yml Composite action that computes release-label policy and SemVer context
 .github/workflows/release-validate-labels-and-suggest-bump.yml Read-only PR release-label check and suggestion summary
