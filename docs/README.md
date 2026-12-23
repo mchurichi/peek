@@ -33,7 +33,74 @@ This folder contains deeper documentation for Peek.
         └──────────────────────┘
 ```
 
+## File recovery
+
+`cmd/peek` binds the server before starting producers. In file mode the listener uses IPv4 loopback. Standalone and stdin-only modes retain the existing listener address. File paths are stored with records and can appear in historical queries, so only expose the database to trusted clients.
+
+```text
+stdin scanner ──────────────────────┐
+local files → internal/follow ──────┴→ internal/ingest → Badger → WS /logs
+                   │                       │
+              GET /sources             pkg/parser
+```
+
+### State and persistence
+
+A concrete absolute path identifies one source in the selected database. A source has a single JSON snapshot under `follow:v1:<path>`. The first generation owns the active path. The snapshot also contains draining and recently retired generations, baseline archive exclusions, gap history and counters. File IDs come from the opened object (Unix device/inode or Windows volume serial/file index). Windows opens permit read, write and delete sharing. Each logical generation has a separate random ID, including after a truncate or reset.
+
+| State | Meaning |
+|---|---|
+| active | Current primary file |
+| draining | Superseded or inferred archive, still eligible for reads |
+| retired | Stable EOF for five seconds. A verified late append can reopen it |
+| missing | Previously identified file currently unavailable or deferred at the handle limit |
+| lost | Truncation or conflicting content invalidated the old byte sequence |
+
+The read cursor can run ahead of the committed position. Framing uses byte offsets and separate per-generation buffers. Only complete LF-delimited records advance the saved offset after initialization. Parsing strips the optional CR. Oversized input is discarded in bounded chunks up to LF. An initial EOF that ends mid-line sets a persisted skip flag. A retiring fragment stays behind its checkpoint and generates a diagnostic.
+
+`CommitSource` compares the exact previous snapshot inside a synced Badger update. The update stores all accepted records under the unchanged `log:{timestamp_nano}:{id}` keys and the next snapshot, including any explicit rejections. Rotation installs the replacement and the old generation states together. A failed or ambiguous commit forces a reload before retry. There is no separate checkpoint flush. Never use event timestamps, message equality, a file descriptor position or WebSocket acknowledgements to infer progress.
+
+| Crash point | Restart result, assuming unchanged readable bytes |
+|---|---|
+| After durable initial EOF | Resume the saved baseline, even if new bytes arrived |
+| After framing, before commit | Parse from the previous complete boundary |
+| After commit, before acknowledgement | Resume from the new checkpoint without replay |
+| After commit, before WebSocket delivery | Query retained records or reconnect |
+| During a generation transition | Recover either the previous snapshot or the complete transition |
+
+The embedded UI gets direct post-commit updates. Slow clients reconnect and refresh. Live delivery is best effort. Queries, retention, database cleaning and field discovery only scan log keys. Database size reporting still includes checkpoint metadata. Resetting one exact path removes its entire snapshot without deleting logs.
+
+### Discovery and gaps
+
+Discovery polls every 250 ms. Retry delays grow up to five seconds. A glob uses Go filepath matching. Overlapping paths are normalized and sorted. Live aliases share an owner by filesystem identity. The source name is the original primary basename. Changing configured paths or moving the database can change which checkpoints are available.
+
+Recovery checks size and SHA-256 samples of up to 128 bytes each at the beginning and immediately before the committed offset. The first encounter inventories existing numeric siblings without tailing them. A verified prior active generation at suffix N permits inference of unseen, unclaimed decimal suffixes N−1 through 1. This requires exact positive integers without padding. Archives are processed fairly alongside the current file. There is no total ordering guarantee across generations.
+
+A gap is a historical warning. `offset` and `observed_end` refer to the affected or anchoring generation. For a missing **known** generation, a positive difference measures previously observed unread bytes. For an **unseen** missing suffix the length is unknown. An inferred archive is marked `inferred`. Excluded identities, missing numbers, truncated data, incomplete inventories, limits and ambiguous aliases can prevent inference. A manually restored intermediate backup can still pass the naming heuristic. Identity reuse and truncate/regrow with matching samples cannot always be distinguished. Copytruncate can erase bytes between copy and truncate even with perfect detection.
+
+### Bounds and lifecycle
+
+- One scheduler reads one 64 KiB chunk or up to 256 lines per generation per round. There is no unbounded producer queue. Synchronous commits pause the reader. A blocked filesystem call can delay the whole scheduler, so use local regular files.
+- Up to 32 tracked paths and 64 retained file descriptors, plus temporary inspection handles. The file line limit is 256 KiB before LF. Discovery expands globs in memory, so target specific directories.
+- Up to 4,096 directory entries per sibling scan, a numeric anchor up to 128, 128 excluded identities, 64 generations per source (including the active file) and the latest 32 gap details plus a total count. Incomplete initial inventories disable inference. Checkpoints for inactive primary paths remain until explicitly reset. Very old generations outside the history window may no longer be recoverable.
+- Shutdown stops scheduling reads, waits for the current transaction, closes descriptors, shuts down HTTP and WebSockets, and syncs and closes storage. The stdin scanner cannot hold the database open while blocked on an idle pipe.
+
+### Verification
+
+```bash
+mise exec -- go test -race -count=1 ./...
+mise exec -- go test -count=10 ./internal/follow
+mise exec -- go vet ./...
+mise exec -- npx playwright test e2e/follow.spec.mjs
+```
+
+The follower tests advance scheduler time deterministically and use real temporary files. The crash test exits a child process without cleanup on both sides of a Badger commit, then reopens the database. Permission tests skip when the test user can read a mode-000 file. Run native rotation tests on each target OS to exercise actual sharing and rename semantics.
+
 ## API Endpoints
+
+### GET /sources
+
+Returns a snapshot with `sources`, `discovery_errors`, `open` and `limits` when following. Each row reports path, current state, last error, byte lag, generation progress and gaps. Lag includes pending fragments and is measured against observed sizes. A source may retry while others continue. Outside file mode, the endpoint returns an empty source list.
 
 ### GET /health
 Health check endpoint

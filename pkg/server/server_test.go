@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/mchurichi/peek/internal/ingest"
 	"github.com/mchurichi/peek/pkg/storage"
 )
 
@@ -213,7 +214,7 @@ func TestStaticHandlers(t *testing.T) {
 	}
 }
 
-func TestBroadcastWorkerSendsNewEntries(t *testing.T) {
+func TestPostCommitBroadcastAcceptsHistoricalEntries(t *testing.T) {
 	db := newTestStorage(t)
 	s := NewServer(db, nil)
 
@@ -227,24 +228,16 @@ func TestBroadcastWorkerSendsNewEntries(t *testing.T) {
 	s.clients[nil] = c
 	s.mu.Unlock()
 
-	lastCheck := time.Now().UTC()
-	storeLog(t, db, "old", "INFO", "historical log", lastCheck.Add(-time.Minute), nil)
-	ticks := make(chan time.Time, 1)
-	workerDone := make(chan struct{})
-	go func() {
-		defer close(workerDone)
-		s.runBroadcastWorker(ticks, lastCheck)
-	}()
-	t.Cleanup(func() {
-		close(s.stopBroadcast)
-		<-workerDone
-		close(c.done)
-	})
-
-	// The committed entry must be newer than the worker's initial watermark.
-	// Only then permit the worker to poll, avoiding a race with the DB write.
-	storeLog(t, db, "late", "INFO", "late log", lastCheck.Add(time.Nanosecond), nil)
-	ticks <- time.Now()
+	defer close(c.done)
+	// Only the new commit should be delivered, even when its event time
+	// precedes an existing entry. No polling interval or sleeps are needed.
+	now := time.Now().UTC()
+	storeLog(t, db, "old", "INFO", "already stored", now, nil)
+	late := &storage.LogEntry{ID: "late", Timestamp: now.Add(-time.Hour)}
+	pipe := ingest.New(db, "auto", s.BroadcastLog)
+	if err := pipe.Commit("app.log", nil, []byte("checkpoint"), []*storage.LogEntry{late}); err != nil {
+		t.Fatal(err)
+	}
 
 	select {
 	case msg := <-c.send:
@@ -253,7 +246,7 @@ func TestBroadcastWorkerSendsNewEntries(t *testing.T) {
 			t.Fatalf("expected newly committed entry, got %#v", msg)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatalf("timed out waiting for broadcast worker message")
+		t.Fatal("timed out waiting for committed entry")
 	}
 	select {
 	case msg := <-c.send:

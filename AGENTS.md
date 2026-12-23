@@ -1,6 +1,6 @@
 # Peek
 
-Minimalist CLI log collector and web UI. Single Go binary — reads structured logs from stdin, stores in BadgerDB, serves a real-time web dashboard.
+Minimalist CLI log collector and web UI. Single Go binary — reads structured logs from stdin or local files, stores in BadgerDB, serves a real-time web dashboard.
 
 ## Build & Run
 
@@ -13,6 +13,9 @@ mise exec -- go run ./cmd/peek version
 
 # Collect mode (pipe stdin + web UI)
 cat app.log | mise exec -- go run ./cmd/peek --port 8080
+
+# Follow files (history visible, resume saved checkpoints)
+mise exec -- go run ./cmd/peek --follow 'logs/*.log'
 
 # Standalone mode (browse stored logs)
 mise exec -- go run ./cmd/peek
@@ -51,6 +54,9 @@ No linter or formatter is configured yet. Use `mise exec -- go vet ./...` for ba
 
 ```
 cmd/peek/main.go          CLI entry point, flag parsing, collect/standalone routing
+internal/follow/           File reconciliation, framing, recovery and diagnostics
+internal/ingest/           Shared parser, storage and post-commit publication
+pkg/storage/checkpoint.go  Compare-and-commit file snapshots and log batches
 internal/config/config.go  TOML config, defaults, size parsing
 pkg/parser/detector.go     Auto-detection of log formats (JSON, logfmt)
 pkg/parser/parser.go       JSON and logfmt parsers
@@ -62,6 +68,7 @@ pkg/server/index.html      Web UI (embedded via //go:embed)
 playwright.config.mjs      Playwright Test runner config (Chromium, retries, artifacts)
 e2e/run.sh                 Compatibility wrapper for Playwright Test invocations
 e2e/helpers.mjs            Shared E2E helpers (server lifecycle, deterministic ports, DOM utils)
+e2e/follow.spec.mjs        Live file inputs, filters, restart and rotation gaps
 e2e/table.spec.mjs         Table rendering, expand/collapse, pinned columns
 e2e/resize.spec.mjs        Column resize behavior
 e2e/search.spec.mjs        Search syntax highlighting and field autocompletion
@@ -92,7 +99,7 @@ scripts/get-peek.sh        Linux install/uninstall script for GitHub release bin
 ## Dependencies
 
 - Go 1.27.3 (pinned in `go.mod` and `mise.toml`; CI and release builds use `go.mod`)
-- BadgerDB, Gorilla WebSocket, BurntSushi/toml
+- BadgerDB, Gorilla WebSocket, BurntSushi/toml, golang.org/x/sys/windows for file handles
 - Frontend: VanJS (~1KB, bundled in binary), no build step
 - E2E: `@playwright/test` runner + `playwright` (Node.js)
 - Release: GoReleaser via GitHub Actions
@@ -100,9 +107,10 @@ scripts/get-peek.sh        Linux install/uninstall script for GitHub release bin
 ## Architecture
 
 ```
-stdin → Parser (JSON/logfmt/auto) → BadgerDB (~/.peek/db)
+stdin or file follower → internal/ingest → BadgerDB (~/.peek/db)
                                          ↕
                               HTTP Server (localhost:8080)
+                              ├─ GET  /sources (file diagnostics)
                               ├─ GET  /health
                               ├─ GET  /stats
                               ├─ GET  /fields (distinct field names + top values)
@@ -125,7 +133,7 @@ BadgerDB keys: `log:{timestamp_nano}:{id}` — enables time-range key seeking.
 - Wrap errors: `fmt.Errorf("context: %w", err)`
 - Storage methods hold `sync.RWMutex` for concurrent access
 - All query filters implement `Filter` interface: `Match(*LogEntry) bool`
-- Key prefixes: `log:`
+- Key prefixes: `log:` and `follow:v1:`. Keep progress and gap metadata out of log scans.
 
 ### Web UI
 - VanJS reactive state via `van.state()` and `van.derive()`
@@ -161,6 +169,7 @@ BadgerDB keys: `log:{timestamp_nano}:{id}` — enables time-range key seeking.
 - **No VanJS state mutation**: always replace (`logs.val = [...logs.val, entry]`)
 - **Filter interface**: new query features must implement `Match(*LogEntry) bool`
 - **BadgerDB key format**: maintain `log:{timestamp_nano}:{id}` — time-range optimizations depend on it
+- **File recovery**: commit file records and byte progress in one synced Badger transaction. Publish only after commit. Preserve checkpoints during log retention and cleaning. See `docs/README.md` for the generation and gap contract.
 - **New UI features need E2E tests** following the existing Playwright pattern
 - **Run Go and test commands via mise**: use `mise exec -- ...` for `go`, `node`, and `npm` commands documented here
 - **Docs boundary**: `/README.md` is consumer-facing usage; `/docs/README.md` is technical/developer/testing guidance
