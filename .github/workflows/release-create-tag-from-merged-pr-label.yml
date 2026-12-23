@@ -8,9 +8,10 @@ permissions:
   contents: read
   pull-requests: read
 
+# Queue entire test/tag/publish chain. No older pending run is replaced.
 concurrency:
   group: release-main
-  cancel-in-progress: false
+  queue: max
 
 jobs:
   build-test-e2e:
@@ -24,117 +25,30 @@ jobs:
     permissions:
       contents: write
       pull-requests: read
-      actions: write
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
-      - name: Resolve merged PR for commit
-        id: pr_context
+      - name: Resolve or create SemVer tag
+        id: tag
         uses: actions/github-script@v9
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
-            const owner = context.repo.owner;
-            const repo = context.repo.repo;
-            const mergeSha = context.sha;
+            const { tagMergedRelease } = require('./.github/scripts/release-reliability.cjs');
+            const tag = await tagMergedRelease({ github, context, core });
+            core.setOutput('tag', tag || '');
 
-            const resp = await github.rest.repos.listPullRequestsAssociatedWithCommit({
-              owner,
-              repo,
-              commit_sha: mergeSha,
-              per_page: 20,
-            });
-
-            const mergedMainPrs = (resp.data || []).filter(pr => pr.merged_at && pr.base?.ref === 'main');
-            if (mergedMainPrs.length === 0) {
-              core.info(`No merged PR associated with commit ${mergeSha}. Skipping release tag.`);
-              core.setOutput('has_pr', 'false');
-              return;
-            }
-
-            mergedMainPrs.sort((a, b) => new Date(b.merged_at) - new Date(a.merged_at));
-            const pr = mergedMainPrs[0];
-
-            core.info(`Using merged PR #${pr.number} for release labeling.`);
-            core.setOutput('has_pr', 'true');
-            core.setOutput('pr_number', String(pr.number));
-            core.setOutput('pr_title', pr.title || '');
-            core.setOutput('pr_body', pr.body || '');
-            core.setOutput('pr_labels_json', JSON.stringify(pr.labels || []));
-
-      - name: Compute release context
-        if: ${{ steps.pr_context.outputs.has_pr == 'true' }}
-        id: release_context
-        uses: ./.github/actions/compute-release-context
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          owner: ${{ github.repository_owner }}
-          repo: ${{ github.event.repository.name }}
-          pr-number: ${{ steps.pr_context.outputs.pr_number }}
-          pr-title: ${{ steps.pr_context.outputs.pr_title }}
-          pr-body: ${{ steps.pr_context.outputs.pr_body }}
-          pr-labels-json: ${{ steps.pr_context.outputs.pr_labels_json }}
-          include-suggestion: 'false'
-
-      - name: Create SemVer tag
-        if: ${{ steps.pr_context.outputs.has_pr == 'true' }}
-        uses: actions/github-script@v9
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          script: |
-            const owner = context.repo.owner;
-            const repo = context.repo.repo;
-            const mergeSha = context.sha;
-            const policyOk = '${{ steps.release_context.outputs.policy_ok }}' === 'true';
-            const bump = '${{ steps.release_context.outputs.selected_bump }}';
-            const nextTag = '${{ steps.release_context.outputs.selected_next_tag }}';
-
-            if (!policyOk) {
-              core.setFailed('Expected exactly one release label on merged PR.');
-              return;
-            }
-
-            if (bump === 'skip') {
-              core.info('skip-release label selected; no tag will be created.');
-              return;
-            }
-
-            if (!nextTag) {
-              core.setFailed('Failed to compute next SemVer tag from selected release label.');
-              return;
-            }
-
-            try {
-              await github.rest.git.createRef({
-                owner,
-                repo,
-                ref: `refs/tags/${nextTag}`,
-                sha: mergeSha,
-              });
-              core.info(`Created tag ${nextTag} at ${mergeSha}`);
-            } catch (err) {
-              if (err.status === 422) {
-                core.setFailed(`Tag ${nextTag} already exists. Check for concurrent/manual tagging.`);
-                return;
-              }
-              throw err;
-            }
-
-      - name: Trigger publish workflow
-        if: ${{ steps.pr_context.outputs.has_pr == 'true' }}
-        uses: actions/github-script@v9
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          script: |
-            const bump = '${{ steps.release_context.outputs.selected_bump }}';
-            const nextTag = '${{ steps.release_context.outputs.selected_next_tag }}';
-            if (bump === 'skip' || !nextTag) return;
-            await github.rest.actions.createWorkflowDispatch({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              workflow_id: 'release-publish-artifacts-from-tag.yml',
-              ref: 'main',
-              inputs: { tag: nextTag },
-            });
-            core.info(`Dispatched publish workflow for tag ${nextTag}`);
+  publish:
+    if: needs.create-tag-from-merged-pr-label.outputs.tag != ''
+    needs: create-tag-from-merged-pr-label
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release-publish-artifacts-from-tag.yml
+    with:
+      tag: ${{ needs.create-tag-from-merged-pr-label.outputs.tag }}
+      expected-sha: ${{ github.sha }}

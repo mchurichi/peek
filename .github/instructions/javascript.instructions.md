@@ -75,4 +75,5 @@ The wrapper delegates to Playwright Test. Do not run specs as standalone Node sc
 ## Release automation scripts (.github/scripts/)
 
 - Keep ecosystem suggestion defaults aligned with `.github/dependabot.yml` and retain the trusted-workflow boundary described in `docs/README.md`.
-- Test changes with `mise exec -- node --test .github/scripts/release-pr-comment.test.cjs`.
+- Release allocation and publication recovery use exact commit SHAs, require the preceding version to be fully published before allocating a new tag, never mutate an existing tag, and fail closed on ambiguous or partially published releases, including a same-SHA tag whose PR is later relabelled `skip-release`. Keep GitHub API write effects in mocked tests and maintain the release recovery guidance in `docs/README.md`.
+- Test changes with `mise exec -- node --test .github/scripts/*.test.cjs`.
