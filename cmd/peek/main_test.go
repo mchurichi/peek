@@ -54,6 +54,7 @@ func TestParseDuration(t *testing.T) {
 func TestExpandPath(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	got := expandPath("~/peek")
 	want := filepath.Join(home, "peek")
 	if got != want {
@@ -105,6 +106,29 @@ func TestRunDbSubcommandsWithTempDB(t *testing.T) {
 	}
 }
 
+// installTestShutdown delivers an interrupt only after the application has
+// registered its shutdown channel. Sending os.Interrupt to the current process
+// is unsupported on Windows and sleeping before registration is racy.
+func installTestShutdown(t *testing.T, delay time.Duration) {
+	t.Helper()
+	original := notifyShutdownSignal
+	var timer *time.Timer
+	notifyShutdownSignal = func(ch chan<- os.Signal, _ ...os.Signal) {
+		timer = time.AfterFunc(delay, func() {
+			select {
+			case ch <- os.Interrupt:
+			default:
+			}
+		})
+	}
+	t.Cleanup(func() {
+		if timer != nil {
+			timer.Stop()
+		}
+		notifyShutdownSignal = original
+	})
+}
+
 func TestRunServerModeGracefulShutdown(t *testing.T) {
 	cfg := &config.Config{}
 	*cfg = *config.DefaultConfig()
@@ -112,11 +136,7 @@ func TestRunServerModeGracefulShutdown(t *testing.T) {
 	cfg.Server.AutoOpenBrowser = false
 	cfg.Server.Port = 0
 
-	go func() {
-		time.Sleep(300 * time.Millisecond)
-		p, _ := os.FindProcess(os.Getpid())
-		_ = p.Signal(os.Interrupt)
-	}()
+	installTestShutdown(t, 300 * time.Millisecond)
 
 	if err := runServerMode(cfg); err != nil {
 		t.Fatalf("runServerMode() error = %v", err)
@@ -144,11 +164,7 @@ func TestRunCollectModeProcessesInputAndShutsDown(t *testing.T) {
 		_ = w.Close()
 	}()
 
-	go func() {
-		time.Sleep(500 * time.Millisecond)
-		p, _ := os.FindProcess(os.Getpid())
-		_ = p.Signal(os.Interrupt)
-	}()
+	installTestShutdown(t, 500 * time.Millisecond)
 
 	if err := runCollectMode(cfg, true); err != nil {
 		t.Fatalf("runCollectMode() error = %v", err)
@@ -265,11 +281,7 @@ func TestMainCollectModeFlow(t *testing.T) {
 		_, _ = w.WriteString(`{"timestamp":"2025-01-01T00:00:00Z","level":"INFO","message":"from-main"}` + "\n")
 		_ = w.Close()
 	}()
-	go func() {
-		time.Sleep(700 * time.Millisecond)
-		p, _ := os.FindProcess(os.Getpid())
-		_ = p.Signal(os.Interrupt)
-	}()
+	installTestShutdown(t, 700 * time.Millisecond)
 
 	main()
 }
@@ -315,7 +327,8 @@ func TestRunDbStatsConfigError(t *testing.T) {
 }
 
 func TestRunServerModePortInUseReturnsError(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	// Reserve exactly the wildcard address used by the server on all platforms.
+	ln, err := net.Listen("tcp", ":0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
@@ -327,6 +340,8 @@ func TestRunServerModePortInUseReturnsError(t *testing.T) {
 	cfg.Server.AutoOpenBrowser = false
 	cfg.Server.Port = port
 
+	// Fail instead of hanging if the server unexpectedly acquires the port.
+	installTestShutdown(t, 5 * time.Second)
 	err = runServerMode(cfg)
 	if err == nil {
 		t.Fatalf("expected server start error for occupied port")
@@ -435,11 +450,7 @@ func TestRunCollectModeFreshModeWithExistingLogs(t *testing.T) {
 		_ = w.Close()
 	}()
 
-	go func() {
-		time.Sleep(500 * time.Millisecond)
-		p, _ := os.FindProcess(os.Getpid())
-		_ = p.Signal(os.Interrupt)
-	}()
+	installTestShutdown(t, 500 * time.Millisecond)
 
 	if err := runCollectMode(cfg, false); err != nil {
 		t.Fatalf("runCollectMode(fresh mode) error = %v", err)

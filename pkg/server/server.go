@@ -490,32 +490,35 @@ func (s *Server) StartBroadcastWorker() {
 	go func() {
 		ticker := time.NewTicker(100 * time.Millisecond)
 		defer ticker.Stop()
-
-		lastCheck := time.Now()
-
-		for {
-			select {
-			case <-s.stopBroadcast:
-				return
-			case <-ticker.C:
-				now := time.Now()
-
-				// Query for new entries since last check
-				entries := make([]*storage.LogEntry, 0, 100)
-				s.storage.Scan(func(entry *storage.LogEntry) error {
-					if entry.Timestamp.After(lastCheck) {
-						entries = append(entries, entry)
-					}
-					return nil
-				})
-
-				// Broadcast new entries
-				for _, entry := range entries {
-					s.BroadcastLog(entry)
-				}
-
-				lastCheck = now
-			}
-		}
+		s.runBroadcastWorker(ticker.C, time.Now())
 	}()
+}
+
+// runBroadcastWorker accepts the tick stream so its polling behaviour can be
+// exercised without relying on scheduler and database write timing.
+func (s *Server) runBroadcastWorker(ticks <-chan time.Time, lastCheck time.Time) {
+	for {
+		select {
+		case <-s.stopBroadcast:
+			return
+		case <-ticks:
+			now := time.Now()
+
+			// Query for new entries since last check
+			entries := make([]*storage.LogEntry, 0, 100)
+			s.storage.Scan(func(entry *storage.LogEntry) error {
+				if entry.Timestamp.After(lastCheck) {
+					entries = append(entries, entry)
+				}
+				return nil
+			})
+
+			// Broadcast new entries
+			for _, entry := range entries {
+				s.BroadcastLog(entry)
+			}
+
+			lastCheck = now
+		}
+	}
 }

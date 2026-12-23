@@ -161,6 +161,12 @@ cat /tmp/peek-sample.log | go run ./cmd/peek --all --no-browser
 --help                     Show usage
 ```
 
+## Continuous Integration
+
+Every PR and the main release workflow run the existing Linux build, vet, Go race tests, release-helper tests and Chromium E2E tests. A parallel native matrix runs build, vet and all Go tests on `windows-latest` and `macos-26-intel`. Intel tests Darwin filesystem and runtime behaviour; it does not replace ARM64 execution tests. Release builds still compile both architectures. Keep test timeouts bounded and fix portability failures rather than silently skipping them.
+
+Before starting new Peek implementation, bug fixes or CI changes, open or identify an issue with explicit acceptance criteria. Link the PR to the issue (e.g. `Closes #81`) and verify those criteria before merge.
+
 ## Release Automation
 
 Peek uses label-driven release automation in GitHub Actions:

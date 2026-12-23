@@ -76,7 +76,7 @@ e2e/ui-prefs.spec.mjs      Persistent UI preferences (columns, widths, time pres
 e2e/lucene-query.spec.mjs  Lucene query features: existence (field:*), regex, FTS, +/-, wildcard
 e2e/screenshot.mjs         Screenshot generator with realistic data
 e2e/loggen.mjs             Manual test-data log generator (json/logfmt/mixed)
-.github/workflows/ci-build-test.yml   CI pipeline (build, vet, unit tests, E2E tests)
+.github/workflows/ci-build-test.yml   CI pipeline (Linux race/E2E and Windows/Intel macOS native build, vet, tests)
 .github/actions/compute-release-context/action.yml Composite action that computes release-label policy and SemVer context
 .github/workflows/release-validate-labels-and-suggest-bump.yml Read-only PR release-label check and suggestion summary
 .github/workflows/release-comment-suggestion.yml Trusted post-check suggestion comment
@@ -116,6 +116,8 @@ BadgerDB keys: `log:{timestamp_nano}:{id}` — enables time-range key seeking.
 ## Code Conventions
 
 ### Repository
+- **Issue first**: Before beginning new Peek implementation, fixes, or CI work, find or create a GitHub issue with clear acceptance criteria. Link the PR to that issue (e.g. `Closes #81`); verify the criteria before merging.
+- **Native CI**: Linux runs the full race and browser suites. Windows and Intel macOS run build, vet and all Go unit tests in parallel, on PRs and main. Keep tests portable and bounded; do not suppress real test failures. ARM64 is still cross-built for releases.
 - Use Conventional Commits for all commit messages and PR titles across the entire repository (Go, UI, docs, CI, tooling): `feat:`, `fix:`, `docs:`, `chore:`, `refactor:`, `test:`, `perf:`, `ci:`, `build:`, `style:`, `revert:`; use `!` for breaking changes, e.g. `feat!:`
 
 ### Go

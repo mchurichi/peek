@@ -23,6 +23,10 @@ import (
 
 var version = "dev"
 
+// Injectable so shutdown tests can exercise the same control flow on systems
+// where signalling the current process is unsupported.
+var notifyShutdownSignal = signal.Notify
+
 func main() {
 	// Check for subcommand first
 	args := os.Args[1:]
@@ -524,7 +528,7 @@ func runCollectMode(cfg *config.Config, showAll bool) error {
 
 	// Keep server alive after stdin closes so user can still browse logs
 	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
+	notifyShutdownSignal(sigChan, os.Interrupt, syscall.SIGTERM)
 	<-sigChan
 	signal.Stop(sigChan)
 	log.Println("Shutting down...")
@@ -564,7 +568,7 @@ func runServerMode(cfg *config.Config) error {
 
 	// Setup graceful shutdown
 	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
+	notifyShutdownSignal(sigChan, os.Interrupt, syscall.SIGTERM)
 
 	// Start server in goroutine
 	errChan := make(chan error, 1)
