@@ -17,14 +17,16 @@ cat app.log | mise exec -- go run ./cmd/peek --port 8080
 # Follow files (history visible, resume saved checkpoints)
 mise exec -- go run ./cmd/peek --follow 'logs/*.log'
 
-# Standalone mode (browse stored logs)
-mise exec -- go run ./cmd/peek
+# Standalone mode (browse stored logs without starting configured file inputs)
+mise exec -- go run ./cmd/peek --no-follow
 
 # E2E tests (requires Playwright)
 mise exec -- npm run test:e2e
 mise exec -- ./e2e/run.sh --headless --parallel 3
 
 # Single E2E spec
+mise exec -- npx playwright test e2e/follow.spec.mjs
+mise exec -- npx playwright test e2e/field-exclude-button.spec.mjs
 mise exec -- npx playwright test e2e/table.spec.mjs
 mise exec -- npx playwright test e2e/resize.spec.mjs
 mise exec -- npx playwright test e2e/search.spec.mjs
@@ -48,7 +50,7 @@ curl -fsSL https://raw.githubusercontent.com/mchurichi/peek/main/scripts/get-pee
 curl -fsSL https://raw.githubusercontent.com/mchurichi/peek/main/scripts/get-peek.sh | sh -s -- uninstall --purge --force
 ```
 
-No linter or formatter is configured yet. Use `mise exec -- go vet ./...` for basic checks.
+Use `mise exec -- gofmt` on changed Go files and `mise exec -- go vet ./...` for basic checks; no separate linter is configured.
 
 ## Project Structure
 
@@ -75,6 +77,7 @@ e2e/search.spec.mjs        Search syntax highlighting and field autocompletion
 e2e/search-caret.spec.mjs  Search caret/overlay alignment
 e2e/sliding-window.spec.mjs Sliding time presets via client-side window pruning
 e2e/field-filter-append.spec.mjs Field-value click appends safe Lucene token to query
+e2e/field-exclude-button.spec.mjs Field-value exclusion appends a safe NOT filter
 e2e/query-history.spec.mjs Query history and starred queries (localStorage, shortcuts, dropdowns)
 e2e/datetime.spec.mjs      Datetime range picker UI and API integration
 e2e/levelless.spec.mjs     Levelless log entries rendering and filtering
@@ -124,14 +127,14 @@ BadgerDB keys: `log:{timestamp_nano}:{id}` — enables time-range key seeking.
 ## Code Conventions
 
 ### Repository
-- **Issue first**: Before beginning new Peek implementation, fixes, or CI work, find or create a GitHub issue with clear acceptance criteria. Link the PR to that issue (e.g. `Closes #81`); verify the criteria before merging.
+- **Issue first**: Before beginning new Peek implementation, fixes, CI, or documentation work, find or create a GitHub issue with clear acceptance criteria. Link the PR to that issue (e.g. `Closes #81`); verify the criteria before merging.
 - **Native CI**: Linux runs the full race and browser suites. Windows and Intel macOS run build, vet and all Go unit tests in parallel, on PRs and main. Keep tests portable and bounded; do not suppress real test failures. ARM64 is still cross-built for releases.
 - Use Conventional Commits for all commit messages and PR titles across the entire repository (Go, UI, docs, CI, tooling): `feat:`, `fix:`, `docs:`, `chore:`, `refactor:`, `test:`, `perf:`, `ci:`, `build:`, `style:`, `revert:`; use `!` for breaking changes, e.g. `feat!:`
 
 ### Go
 - Standard layout: `cmd/`, `pkg/`, `internal/`
 - Wrap errors: `fmt.Errorf("context: %w", err)`
-- Storage methods hold `sync.RWMutex` for concurrent access
+- Keep storage lock ownership and Badger transaction boundaries explicit; avoid holding locks over long scans.
 - All query filters implement `Filter` interface: `Match(*LogEntry) bool`
 - Key prefixes: `log:` and `follow:v1:`. Keep progress and gap metadata out of log scans.
 
@@ -175,7 +178,7 @@ BadgerDB keys: `log:{timestamp_nano}:{id}` — enables time-range key seeking.
 - **Docs boundary**: `/README.md` is consumer-facing usage; `/docs/README.md` is technical/developer/testing guidance
 - **Technical utilities docs**: document tools like `e2e/loggen.mjs` in `/docs/README.md`, not `/README.md`
 - **Installer script compatibility**: keep `scripts/get-peek.sh` POSIX `sh` and aligned with GoReleaser asset names/checksum output
-- **Keep AGENTS.md up to date**: any change that alters build commands, project structure, dependencies, architecture, conventions, or critical rules documented here MUST include a corresponding update to this file in the same commit
+- **Keep documentation and agent instructions up to date**: for every PR, review `README.md`, `docs/README.md`, `AGENTS.md`, and all applicable scoped instructions under `.github/instructions/` (plus any other affected docs). Changes to user-visible behaviour, usage, APIs, configuration, build/test commands, architecture, dependencies, CI/release policy, conventions, or critical rules MUST update the affected documentation and instructions in the same PR. Keep consumer and developer guidance in their designated files; do not duplicate detailed contracts unnecessarily. In the PR description, list the documentation updated or explicitly explain why no update is required. Check this as part of acceptance before merging.
 - **Release labels are mandatory for PRs**: exactly one of `release:patch`, `release:minor`, `release:major`, or `skip-release` is required before merge
 
 - **Release label suggestions**: authenticated Dependabot PRs use the ecosystem defaults in `.github/dependabot.yml` (Go runtime → patch; npm test tooling and Actions → skip). Keep the helper policy aligned with that configuration; suggestions are advisory and the selected label determines the release.
