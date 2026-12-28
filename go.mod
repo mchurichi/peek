@@ -6,7 +6,7 @@ require (
 	github.com/BurntSushi/toml v1.6.0
 	github.com/dgraph-io/badger/v4 v4.9.6
 	github.com/gorilla/websocket v1.5.3
-	golang.org/x/sys v0.41.0
+	golang.org/x/sys v0.51.0
 )
 
 require (
