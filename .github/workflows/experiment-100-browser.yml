@@ -1,0 +1,64 @@
+name: "Experiment #100: compare browser rendering"
+on:
+  push:
+    branches: ['experiment/100-windowed-log-ui']
+    paths: ['.github/workflows/experiment-100-browser.yml']
+permissions:
+  contents: read
+jobs:
+  browser-compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+      PEEK_BENCH_PORT: '19441'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Build exact variants
+        run: |
+          mkdir -p "$RUNNER_TEMP/peek100" results-ui100
+          git worktree add --detach "$RUNNER_TEMP/peek-base" a37ac90f0c08c37e51e690c0b510eea3db951a29
+          git worktree add --detach "$RUNNER_TEMP/peek-windowed" 0ab1631198a7cd9086d22d7cd0321142c0dab915
+          git worktree add --detach "$RUNNER_TEMP/peek-incremental" ce291fd57d22f5d9cf473fd752ccb19057d838d3
+          (cd "$RUNNER_TEMP/peek-base" && go build -o "$RUNNER_TEMP/peek100/base" ./cmd/peek)
+          (cd "$RUNNER_TEMP/peek-windowed" && go build -o "$RUNNER_TEMP/peek100/windowed" ./cmd/peek)
+          (cd "$RUNNER_TEMP/peek-incremental" && go build -o "$RUNNER_TEMP/peek100/incremental" ./cmd/peek)
+          cp "$RUNNER_TEMP/peek-incremental/e2e/benchmark-windowed.mjs" e2e/benchmark-windowed.mjs
+          { echo "baseline=a37ac90f0c08c37e51e690c0b510eea3db951a29"; echo "windowed=0ab1631198a7cd9086d22d7cd0321142c0dab915"; echo "incremental=ce291fd57d22f5d9cf473fd752ccb19057d838d3"; go version; node --version; lscpu; free -m; df -T "$RUNNER_TEMP"; sha256sum "$RUNNER_TEMP"/peek100/*; } > results-ui100/environment.txt
+      - name: Install existing Playwright dependencies
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+      - name: Controlled A/A and balanced three-arm runs (500 logs)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PEEK_BENCH_THIRD_BIN="$RUNNER_TEMP/peek100/incremental"
+          for config in '-1:AA1,AA2' '-2:AA1,AA2' '0:A,B,C' '1:B,C,A' '2:C,A,B'; do
+            PEEK_BENCH_REP="${config%%:*}" PEEK_BENCH_ORDER="${config#*:}" node e2e/benchmark-windowed.mjs "$RUNNER_TEMP/peek100/base" "$RUNNER_TEMP/peek100/windowed" 500 1 | tee -a results-ui100/500.jsonl
+          done
+      - name: Bigger-window stress (2,000 logs; viewport prototype and incremental only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PEEK_BENCH_THIRD_BIN="$RUNNER_TEMP/peek100/incremental"
+          for config in '0:B,C' '1:C,B'; do
+            PEEK_BENCH_REP="${config%%:*}" PEEK_BENCH_ORDER="${config#*:}" node e2e/benchmark-windowed.mjs "$RUNNER_TEMP/peek100/base" "$RUNNER_TEMP/peek100/windowed" 2000 1 | tee -a results-ui100/2000.jsonl
+          done
+      - name: Save measurements
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ui-rendering-comparison-100
+          path: results-ui100/
+          retention-days: 14
