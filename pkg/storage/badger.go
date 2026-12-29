@@ -57,6 +57,12 @@ func NewBadgerStorage(cfg Config) (*BadgerStorage, error) {
 
 	// Open Badger database
 	opts := retentionOptions(dbPath, cfg.RetentionSize)
+	r := newRetention(cfg.RetentionSize, cfg.RetentionDays, opts, nil)
+	// Opening a writable Badger store itself can allocate mmap extents.
+	// Refuse an already depleted filesystem before the engine opens it.
+	if err := checkStartupSpace(dbPath, r.status.ReserveBytes, availableDiskBytes); err != nil {
+		return nil, err
+	}
 
 	db, err := badger.Open(opts)
 	if err != nil {
@@ -71,7 +77,8 @@ func NewBadgerStorage(cfg Config) (*BadgerStorage, error) {
 		doneChan:      make(chan struct{}),
 	}
 
-	s.retention = newRetention(cfg.RetentionSize, cfg.RetentionDays, opts, db.RunValueLogGC)
+	r.gc = db.RunValueLogGC
+	s.retention = r
 	// One bounded startup pass, then continue in background. Measurement
 	// failures are observable and block admission rather than destroying data
 	// or preventing the user from inspecting/cleaning an existing database.

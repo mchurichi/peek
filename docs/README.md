@@ -131,7 +131,10 @@ reserve their already-encoded sizes plus framing slack against the last
 sample, pending transactions and commits since sampling; concurrent writes
 during a scan are counted conservatively. The guard is not a hard quota:
 external disk users, engine compaction and pre-existing data may exceed the
-watermark. A failed disk measurement fails admission closed. Critically low
+watermark. A failed disk measurement fails admission closed. Before opening a writable
+store, Peek checks the free-space reserve as opening Badger can also allocate
+mapped extents. If the reserve cannot be measured or is already depleted, the
+command fails clearly before opening the database; free disk space and retry. Critically low
 filesystem space also prevents unsafe maintenance writes. Reclamation may
 remain pending until a WAL flush or future compaction; do not evict newer
 records indefinitely merely to force instantaneous disk targets.

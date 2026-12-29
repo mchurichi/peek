@@ -139,6 +139,28 @@ func TestAgeExpiresWhileIdle(t *testing.T) {
 	t.Fatal("expired event remained without writes")
 }
 
+func TestWritableStartupRequiresReserve(t *testing.T) {
+	const reserve = 64 * mib
+	for _, tc := range []struct {
+		name    string
+		free    int64
+		err     error
+		blocked bool
+	}{
+		{"low space", reserve - 1, nil, true},
+		{"measurement failure", 0, errors.New("probe failed"), true},
+		{"at reserve", reserve, nil, false},
+		{"above reserve", 2 * reserve, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkStartupSpace("unused", reserve, func(string) (int64, error) { return tc.free, tc.err })
+			if errors.Is(err, ErrStoragePressure) != tc.blocked || (!tc.blocked && err != nil) {
+				t.Fatalf("startup space check = %v", err)
+			}
+		})
+	}
+}
+
 func TestPressureRefusesWholeTransactionAndRecovers(t *testing.T) {
 	s := testRetentionStorage(t, 4*mib, 0)
 	now := time.Now()

@@ -125,6 +125,20 @@ func newRetention(target int64, days int, opts badger.Options, gc func(float64) 
 		notifyEvery: notify, probe: measureDisk, gc: gc}
 }
 
+// A writable Badger open can allocate before the worker exists. This preflight
+// cannot reserve disk space against other processes, but refuses a known
+// depleted filesystem rather than allocating into it.
+func checkStartupSpace(path string, reserve int64, probe func(string) (int64, error)) error {
+	free, err := probe(path)
+	if err != nil {
+		return fmt.Errorf("%w: cannot measure free space before database open: %v", ErrStoragePressure, err)
+	}
+	if free < reserve {
+		return fmt.Errorf("%w: database open requires free-space reserve of %d bytes (available %d); free disk space and retry", ErrStoragePressure, reserve, free)
+	}
+	return nil
+}
+
 // No recursive walks or per-record filesystem calls. Badger uses a flat data
 // directory. Concurrent compaction can remove a file during sampling.
 func measureDisk(path string) (diskUsage, error) {
