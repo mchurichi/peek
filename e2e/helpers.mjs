@@ -143,16 +143,20 @@ export async function clickFieldKey(page, name) {
  */
 export async function expandRow(page) {
   return page.evaluate(() => {
-    const chevrons = document.querySelectorAll('.log-table-body .col-chevron');
-    for (const c of chevrons) {
+    const container = document.querySelector('.log-container');
+    const header = document.querySelector('.log-table-header');
+    if (!container || !header) return false;
+    const top = Math.max(container.getBoundingClientRect().top, header.getBoundingClientRect().bottom);
+    const bottom = container.getBoundingClientRect().bottom;
+    for (const c of container.querySelectorAll('.log-table-body .col-chevron')) {
+      const detail = c.parentElement?.nextElementSibling;
       const r = c.getBoundingClientRect();
-      if (r.top > 50 && r.bottom < window.innerHeight) {
+      if (detail && !detail.classList.contains('visible') && r.top >= top && r.bottom <= bottom) {
         c.click();
         return true;
       }
     }
-    chevrons[0]?.click();
-    return chevrons.length > 0;
+    return false;
   });
 }
 

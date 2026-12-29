@@ -29,7 +29,7 @@ test.describe('field-filter-append', () => {
 
   test('appends safe field tokens and preserves scroll', async ({ page }) => {
     const clickFieldVal = async (value) => page.evaluate((v) => {
-      const cells = document.querySelectorAll('.field-val-cell');
+      const cells = document.querySelectorAll('.detail-row.visible .field-val-cell');
       for (const cell of cells) {
         const valEl = cell.querySelector('.field-val');
         if (valEl && valEl.textContent.trim() === v) {
@@ -61,7 +61,7 @@ test.describe('field-filter-append', () => {
         intervals: [100, 200, 300, 500],
       }).toBe(true);
       await expect.poll(async () => page.evaluate(() =>
-        document.querySelectorAll('.field-val').length
+        document.querySelectorAll('.detail-row.visible .field-val').length
       ), {
         timeout: 5_000,
         intervals: [100, 200, 300],
