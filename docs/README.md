@@ -360,7 +360,8 @@ and separate raw stored value bytes from physically allocated disk blocks.
 For an end-to-end upgrade rehearsal on Linux, use
 `python3 scripts/experiments/storage-upgrade.py OLD_RELEASE NEW_BINARY --db-root /path/to/scratch-disk`.
 This checks the actual older CLI's legacy and guarded-format behaviour, exact
-file offsets and stable record IDs after both conversions, byte-level source
-integrity, interruption before publish, and old stats, clean, reset-source and
+file offsets and stable record IDs after both conversions, an exact old-version
+query for a post-cutover stdin-only record, byte-level source integrity,
+interruption before publish, and old stats, clean, reset-source and
 normal launch rejection. It expects a checksum-verified historical release
 binary built against external magic 0.

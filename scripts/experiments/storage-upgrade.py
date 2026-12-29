@@ -37,7 +37,7 @@ def command(binary, *args, ok=True):
     return result.stdout + result.stderr
 
 
-def collect(binary, path, config, file, expected, previous=()):
+def collect(binary, path, config, file, expected, previous=(), extras=()):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
@@ -66,13 +66,18 @@ def collect(binary, path, config, file, expected, previous=()):
             if proc.poll() is not None:
                 log.seek(0)
                 raise AssertionError(log.read().decode(errors="replace"))
-            result = request(port, "/query", {"query": "*", "limit": len(expected) + 1})
+            result = request(port, "/query", {"query": "*", "limit": len(expected) + len(extras) + 1})
             rows = result["logs"]
-            assert result["total"] == len(expected) == len(rows)
-            assert collections.Counter(r["raw"] for r in rows) == collections.Counter(expected)
+            assert result["total"] == len(expected) + len(extras) == len(rows)
+            assert collections.Counter(r["raw"] for r in rows) == collections.Counter(list(expected) + list(extras))
             actual = {r["raw"]: r for r in rows}
             for r in previous:
                 assert actual[r["raw"]] == r, "previous record or source metadata changed"
+            for raw in extras:
+                assert not actual[raw].get("source"), "stdin record acquired a file source"
+                reqid = json.loads(raw)["request_id"]
+                exact = request(port, "/query", {"query": 'request_id:"' + reqid + '"', "limit": 2})
+                assert exact["total"] == 1 and exact["logs"] == [actual[raw]], "stdin query mismatch"
             offset = 0
             generations = set()
             for raw in expected:
@@ -90,6 +95,57 @@ def collect(binary, path, config, file, expected, previous=()):
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
+
+
+def ingest_stdin(binary, path, config, raw):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    args = [str(binary), "--config", str(config), "--db-path", str(path),
+            "--port", str(port), "--no-browser", "--all", "--no-follow",
+            "--retention-days", "0"]
+    # The row exists only in the stdin stream, never the followed file.
+    with tempfile.TemporaryFile() as log:
+        proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=log, stderr=log)
+        try:
+            proc.stdin.write((raw + "\n").encode())
+            proc.stdin.close()
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise AssertionError("stdin collection terminated early")
+                try:
+                    q = request(port, "/query", {"query": 'request_id:"post-cutover-stdin"', "limit": 2})
+                    if q["total"] == 1:
+                        row = q["logs"][0]
+                        assert row["raw"] == raw and not row.get("source")
+                        assert row["fields"]["nested"] == {"unique": ["stdin", 42, True]}
+                        proc.terminate()
+                        assert proc.wait(timeout=20) == 0
+                        return row
+                except (OSError, ValueError):
+                    pass
+                time.sleep(.02)
+            raise AssertionError("stdin-only record not persisted")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+
+def physical_bytes(path):
+    return sum(p.stat().st_blocks * 512 for p in path.rglob("*") if p.is_file())
+
+
+def convert(binary, source, output, compact=True):
+    start = time.perf_counter()
+    result = command(binary, "db", "convert", "--db-path", source,
+                     "--output", output, "--format", "binary" if compact else "json")
+    print(result.strip(), flush=True)
+    print(json.dumps({"conversion_s": time.perf_counter() - start,
+                      "source_disk_bytes": physical_bytes(source),
+                      "destination_disk_bytes": physical_bytes(output),
+                      "format": "binary" if compact else "json"}), flush=True)
 
 
 def make_rows(start, n):
@@ -147,12 +203,18 @@ def main():
         assert not interrupted.exists() and fingerprint(legacy) == before
         print("SIGKILL during staged conversion: no published DB; source byte-identical", flush=True)
 
-        print(command(new, "db", "convert", "--db-path", legacy, "--output", compact).strip(), flush=True)
+        convert(new, legacy, compact)
         assert fingerprint(legacy) == before
         extra = make_rows(len(rows), 23); add_rows(file, extra); rows += extra
         previous = collect(new, compact, config, file, rows, previous)
+        stdin_raw = json.dumps({"timestamp": "2025-01-01T00:00:00Z", "level": "WARN",
+                                "message": "only recorded after cutover via stdin",
+                                "request_id": "post-cutover-stdin", "nested": {"unique": ["stdin", 42, True]}},
+                               separators=(",", ":"))
+        stdin_row = ingest_stdin(new, compact, config, stdin_raw)
+        previous = collect(new, compact, config, file, rows, previous + [stdin_row], [stdin_raw])
         stats = command(new, "db", "stats", "--config", config, "--db-path", compact)
-        assert "binary (v1)" in stats
+        assert "binary (v1)" in stats and f"Total logs:    {len(previous)}" in stats
         before = fingerprint(compact)
         for suffix in [
             ["db", "stats", "--config", absent, "--db-path", compact],
@@ -165,12 +227,11 @@ def main():
             assert "external magic" in error, error
             assert fingerprint(compact) == before, "rejected command modified compact files"
             print("v0.7.3 rejected:", " ".join(map(str, suffix[:2])), flush=True)
-        print(command(new, "db", "convert", "--db-path", compact, "--output", rollback,
-                      "--format", "json").strip(), flush=True)
+        convert(new, compact, rollback, False)
         assert fingerprint(compact) == before
         extra = make_rows(len(rows), 29); add_rows(file, extra); rows += extra
-        previous = collect(old, rollback, config, file, rows, previous)
-        print("downgrade converted current history, resumed exact original checkpoint:", len(previous), flush=True)
+        previous = collect(old, rollback, config, file, rows, previous, [stdin_raw])
+        print("downgrade preserved post-cutover stdin exact ID/raw/fields; resumed exact original checkpoint:", len(previous), flush=True)
         # New store defaults to compact; exercise normal stats and clean entry points.
         created = root / "new"
         assert "binary (v1)" in command(new, "db", "stats", "--config", config, "--db-path", created)
