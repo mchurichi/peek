@@ -59,10 +59,12 @@ type RetentionStatus struct {
 }
 
 type retentionState struct {
-	mu                                             sync.Mutex
-	status                                         RetentionStatus
-	committed, sampledCommitted, pending, notifyAt int64
-	notifyEvery                                    int64
+	mu                                                           sync.Mutex
+	status                                                       RetentionStatus
+	committed, sampledCommitted, pending, notifyAt               int64
+	notifyEvery                                                  int64
+	maintenancePending, maintenanceCommitted, sampledMaintenance int64
+	deleteBudget, gcBudget                                       int64
 	// Below is owned by maintenanceMu, never held by queries or writes.
 	probe                   func(string) (diskUsage, error)
 	gc                      func(float64) error
@@ -120,7 +122,12 @@ func newRetention(target int64, days int, opts badger.Options, gc func(float64) 
 	if target > 0 {
 		notify = max(256<<10, min(4*mib, target/8))
 	}
-	return &retentionState{status: RetentionStatus{TargetBytes: target, AgeDays: days, AdmissionHighBytes: high,
+	deleteBudget, gcBudget := mib, mib
+	if runtime.GOOS == "windows" {
+		deleteBudget = 2*opts.MemTableSize + mib
+		gcBudget = 2*opts.ValueLogFileSize + mib
+	}
+	return &retentionState{deleteBudget: deleteBudget, gcBudget: gcBudget, status: RetentionStatus{TargetBytes: target, AgeDays: days, AdmissionHighBytes: high,
 		ResumeBytes: resume, ReserveBytes: reserve, GCState: "waiting"},
 		notifyEvery: notify, probe: measureDisk, gc: gc}
 }
@@ -217,7 +224,7 @@ func (r *retentionState) admissionReason(extra int64) string {
 		return "disk measurement unavailable: " + r.status.MeasurementError
 	}
 	delta := r.committed - r.sampledCommitted + r.pending + extra
-	if delta+r.status.ReserveBytes > r.status.FreeBytes {
+	if delta+r.maintenancePending+r.maintenanceCommitted-r.sampledMaintenance+r.status.ReserveBytes > r.status.FreeBytes {
 		return "filesystem free-space reserve"
 	}
 	high := r.status.AdmissionHighBytes
@@ -263,6 +270,50 @@ func (s *BadgerStorage) finishWrite(n int64, committed bool) {
 	}
 }
 
+// Maintenance can allocate tombstones, a rotating WAL or rewritten values.
+// Reserve those bytes against the same free-space ledger as incoming writes;
+// do not apply the size watermark to cleanup itself or it could never reclaim.
+// Charge attempted allocations until a fresh sample, even if an operation fails.
+func (s *BadgerStorage) reserveMaintenance(n int64) error {
+	r := s.retention
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.status.MeasurementError != "" {
+		return fmt.Errorf("%w: maintenance disk measurement unavailable: %s", ErrStoragePressure, r.status.MeasurementError)
+	}
+	used := r.pending + r.committed - r.sampledCommitted + r.maintenancePending + r.maintenanceCommitted - r.sampledMaintenance
+	if used+n+r.status.ReserveBytes > r.status.FreeBytes {
+		return fmt.Errorf("%w: filesystem reserve for maintenance", ErrStoragePressure)
+	}
+	r.maintenancePending += n
+	return nil
+}
+
+func (s *BadgerStorage) finishMaintenance(n int64, attemptedAllocation bool) {
+	r := s.retention
+	r.mu.Lock()
+	r.maintenancePending -= n
+	if attemptedAllocation {
+		r.maintenanceCommitted += n
+	}
+	r.mu.Unlock()
+}
+
+// Called under maintenanceMu by automatic and explicit cleanup. Disk scans
+// remain throttled; outstanding reservations bridge the interval.
+func (s *BadgerStorage) guardedGC() error {
+	if err := s.sampleDisk(time.Now(), false); err != nil {
+		return err
+	}
+	n := max(s.retention.gcBudget, s.RetentionStatus().LargestVlogBytes)
+	if err := s.reserveMaintenance(n); err != nil {
+		return err
+	}
+	err := s.retention.gc(0.5)
+	s.finishMaintenance(n, !errors.Is(err, badger.ErrNoRewrite))
+	return err
+}
+
 func (s *BadgerStorage) wakeCleanup() {
 	select {
 	case s.cleanupChan <- struct{}{}:
@@ -282,6 +333,7 @@ func (s *BadgerStorage) sampleDisk(now time.Time, force bool) error {
 		return nil
 	}
 	startCommit := r.committed
+	startMaintenance := r.maintenanceCommitted
 	r.mu.Unlock()
 	u, err := r.probe(s.GetDBPath())
 	if err == nil {
@@ -311,6 +363,7 @@ func (s *BadgerStorage) sampleDisk(now time.Time, force bool) error {
 	r.status.FreeBytes = u.available
 	r.status.LargestVlogBytes = u.largestVlog
 	r.sampledCommitted = startCommit
+	r.sampledMaintenance = startMaintenance
 	r.setPressure(r.admissionReason(0))
 	return nil
 }
@@ -407,6 +460,13 @@ func (s *BadgerStorage) deleteKeys(keys []retentionKey) (count int, removed int6
 			bytes += k
 			n++
 		}
+		if err = s.sampleDisk(time.Now(), false); err != nil {
+			return count, removed, err
+		}
+		budget := s.retention.deleteBudget
+		if err = s.reserveMaintenance(budget); err != nil {
+			return count, removed, err
+		}
 		var c int
 		var b int64
 		err = s.db.Update(func(tx *badger.Txn) error {
@@ -426,6 +486,7 @@ func (s *BadgerStorage) deleteKeys(keys []retentionKey) (count int, removed int6
 			}
 			return nil
 		})
+		s.finishMaintenance(budget, true)
 		if err != nil {
 			return count, removed, err
 		}
@@ -607,15 +668,15 @@ func (s *BadgerStorage) runGC(now time.Time) {
 	if now.Before(r.nextGC) && !(r.gcBackoff == 0 && (status.Pressure || r.debt > 0) && now.Sub(r.lastGC) >= 5*time.Second) {
 		return
 	}
-	if status.FreeBytes < status.ReserveBytes+status.LargestVlogBytes {
+	r.lastGC = now
+	err := s.guardedGC()
+	if errors.Is(err, ErrStoragePressure) {
 		r.mu.Lock()
 		r.status.GCState = "waiting for free-space reserve"
 		r.mu.Unlock()
 		r.nextGC = now.Add(5 * time.Second)
 		return
 	}
-	r.lastGC = now
-	err := r.gc(0.5)
 	state, reason := "rewritten", ""
 	wait := 5 * time.Second
 	if errors.Is(err, badger.ErrNoRewrite) {
@@ -649,11 +710,8 @@ func (s *BadgerStorage) maintenancePass(forceAge bool) (bool, error) {
 	diskErr := s.sampleDisk(now, forceAge)
 	var ageMore, sizeMore bool
 	var ageErr, sizeErr error
-	// Deleting keys also writes tombstones. Leave some room even for
-	// maintenance and do not write blindly if the filesystem probe failed.
-	if diskErr == nil && s.RetentionStatus().FreeBytes < 8*mib {
-		diskErr = errors.New("insufficient filesystem space for safe maintenance")
-	}
+	// Individual tombstone batches and GC reserve free space atomically
+	// with intake. Do not write blindly if the filesystem probe failed.
 	if diskErr == nil {
 		ageMore, ageErr = s.ageStep(now, forceAge)
 		// Numeric oldest-first selection also prioritizes expired entries

@@ -385,7 +385,7 @@ func (s *BadgerStorage) DeleteOlderThan(cutoff time.Time) (int, error) {
 func (s *BadgerStorage) CompactDatabase() error {
 	s.maintenanceMu.Lock()
 	defer s.maintenanceMu.Unlock()
-	return s.db.RunValueLogGC(0.5)
+	return s.guardedGC()
 }
 
 // CompactDatabaseFully runs value-log GC until there is nothing left to rewrite.
@@ -398,7 +398,7 @@ func (s *BadgerStorage) CompactDatabaseFully() (CompactionResult, error) {
 	res.BeforeBytes = lsmBefore + vlogBefore
 
 	for {
-		err := s.db.RunValueLogGC(0.5)
+		err := s.guardedGC()
 		if err == nil {
 			res.Passes++
 			continue

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/dgraph-io/badger/v4"
 )
@@ -80,6 +81,16 @@ func (s *BadgerStorage) CommitSource(path string, previous, next []byte, entries
 }
 
 func (s *BadgerStorage) ResetSource(path string) error {
+	s.maintenanceMu.Lock()
+	defer s.maintenanceMu.Unlock()
+	if err := s.sampleDisk(time.Now(), false); err != nil {
+		return err
+	}
+	budget := s.retention.deleteBudget
+	if err := s.reserveMaintenance(budget); err != nil {
+		return err
+	}
+	defer s.finishMaintenance(budget, true)
 	return s.db.Update(func(tx *badger.Txn) error {
 		key := []byte(followPrefix + path)
 		if _, err := tx.Get(key); err != nil {

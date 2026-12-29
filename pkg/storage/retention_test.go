@@ -212,6 +212,83 @@ func TestPressureRefusesWholeTransactionAndRecovers(t *testing.T) {
 	}
 }
 
+func TestMaintenanceAndIntakeShareFreeReserve(t *testing.T) {
+	s := testRetentionStorage(t, 0, 0)
+	r := s.retention
+	// Hold the maintenance lock so periodic probes cannot change the
+	// deterministic sample while the injected rewrite is blocked.
+	s.maintenanceMu.Lock()
+	defer s.maintenanceMu.Unlock()
+	originalGC := r.gc
+	defer func() { r.gc = originalGC }()
+	budget := r.gcBudget
+	reserve := s.RetentionStatus().ReserveBytes
+	r.probe = func(string) (diskUsage, error) {
+		return diskUsage{available: reserve + budget + 100}, nil
+	}
+	if err := s.sampleDisk(time.Now(), true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.reserveWrite(101); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.reserveMaintenance(budget); !errors.Is(err, ErrStoragePressure) {
+		t.Fatalf("maintenance ignored a pending intake reservation: %v", err)
+	}
+	s.finishWrite(101, false)
+	started, release, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	r.gc = func(float64) error { close(started); <-release; return nil }
+	go func() { done <- s.guardedGC() }()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("rewrite not admitted: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("rewrite did not start")
+	}
+	if err := s.reserveWrite(101); !errors.Is(err, ErrStoragePressure) {
+		close(release)
+		<-done
+		t.Fatalf("intake ignored active GC reservation: %v", err)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.reserveWrite(101); !errors.Is(err, ErrStoragePressure) {
+		t.Fatalf("intake ignored unsampled maintenance allocation: %v", err)
+	}
+	if err := s.sampleDisk(time.Now(), true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.reserveWrite(101); err != nil {
+		t.Fatalf("fresh sample did not recover: %v", err)
+	}
+	s.finishWrite(101, false)
+}
+
+func TestExplicitMaintenanceCannotConsumeFreeReserve(t *testing.T) {
+	s := testRetentionStorage(t, 0, 0)
+	addEntry(t, s, "keep", time.Now(), "INFO", nil)
+	if err := s.CommitSource("file", nil, []byte("keep"), nil); err != nil {
+		t.Fatal(err)
+	}
+	status := s.RetentionStatus()
+	if err := fakeDisk(t, s, diskUsage{available: status.ReserveBytes + s.retention.deleteBudget - 1}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.DeleteAll(); n != 0 || !errors.Is(err, ErrStoragePressure) {
+		t.Fatalf("manual cleanup allocated into reserve: %d %v", n, err)
+	}
+	if err := s.ResetSource("file"); !errors.Is(err, ErrStoragePressure) {
+		t.Fatalf("checkpoint reset allocated into reserve: %v", err)
+	}
+	cp, err := s.SourceCheckpoint("file")
+	if err != nil || string(cp) != "keep" || !retainedIDs(t, s)["keep"] {
+		t.Fatal("refused maintenance changed records or cursor")
+	}
+}
+
 func TestGCErrorAndNoRewriteAreDistinct(t *testing.T) {
 	s := testRetentionStorage(t, 0, 0)
 	setGC := func(e error) {

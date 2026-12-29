@@ -88,14 +88,22 @@ Maintenance is one serialized background worker, not a query or global
 storage lock. It scans at most 4,096 log keys per chunk and uses bounded
 256-key/64 KiB delete transactions. Numeric timestamps are compared explicitly
 (including negative and variable-width timestamps); the bounded oldest-key
-heap is built across resumable scan chunks. Only `log:` keys qualify, never
+heap is built across resumable scan chunks. Each chunk uses a short snapshot;
+late out-of-order records inserted behind the scan cursor can be considered on
+the next pass, rather than holding a long transaction or starving maintenance
+under continuous writes. Only `log:` keys qualify, never
 `follow:v1:` or other metadata. A full age pass repeats approximately every
 five seconds; work yields between incomplete passes. There is no per-log disk
 walk. Badger compaction handles LSM reclamation; value-log GC is separately
 attempted periodically, distinguishes `ErrNoRewrite` (nothing eligible) from
 failures and backs off after errors. GC waits if the reserve plus the largest
-allocated value-log file cannot fit in available space (including older
-large segments). Cleanup/GC errors are logged and exposed
+allocated value-log file (including older large segments) or platform rewrite
+budget cannot fit in available space after other pending writes. Bounded
+tombstone batches, manual cleanup, and checkpoint reset reserve their own
+free-space budget on the same ledger as intake. They are not blocked by the
+size watermark; insufficient free space defers cleanup until disk space is
+freed. Attempted maintenance allocations remain charged until the next disk
+sample. Cleanup/GC errors are logged and exposed
 through cached status.
 
 The physical check measures allocated bytes for all regular DB files (POSIX
@@ -134,8 +142,7 @@ external disk users, engine compaction and pre-existing data may exceed the
 watermark. A failed disk measurement fails admission closed. Before opening a writable
 store, Peek checks the free-space reserve as opening Badger can also allocate
 mapped extents. If the reserve cannot be measured or is already depleted, the
-command fails clearly before opening the database; free disk space and retry. Critically low
-filesystem space also prevents unsafe maintenance writes. Reclamation may
+command fails clearly before opening the database; free disk space and retry. Low filesystem space also prevents unsafe maintenance writes. Reclamation may
 remain pending until a WAL flush or future compaction; do not evict newer
 records indefinitely merely to force instantaneous disk targets.
 

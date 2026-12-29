@@ -290,7 +290,7 @@ func runDbStats(args []string) error {
 	fmt.Println("===================")
 	fmt.Printf("Path:          %s\n", db.GetDBPath())
 	fmt.Printf("Total logs:    %d\n", stats.TotalLogs)
-	fmt.Printf("Database size (Badger estimate): %.2f MiB\n", stats.DBSizeMB)
+	fmt.Printf("Database size: %.2f MB\n", stats.DBSizeMB)
 	fmt.Printf("On-disk allocation (sample):    %.2f MiB\n", float64(stats.Retention.PhysicalBytes)/(1024*1024))
 	fmt.Printf("Filesystem free (sample):       %.2f MiB\n", float64(stats.Retention.FreeBytes)/(1024*1024))
 	if stats.Retention.Pressure {
