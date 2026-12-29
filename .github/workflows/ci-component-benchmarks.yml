@@ -59,7 +59,7 @@ jobs:
             echo "::error::Expected a device-backed benchmark volume"
             exit 1
           fi
-          go test -run '^$' -bench . -benchmem -count=3 -benchtime=500ms ./internal/benchmark 2>&1 | tee "$results/bench.txt"
+          go test -p 1 -run '^$' -bench . -benchmem -count=3 -benchtime=500ms ./internal/benchmark ./pkg/storage 2>&1 | tee "$results/bench.txt"
 
       - name: Summarize medians
         if: always()

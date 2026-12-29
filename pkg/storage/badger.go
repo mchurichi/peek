@@ -20,6 +20,7 @@ const (
 // BadgerStorage implements log storage with Badger
 type BadgerStorage struct {
 	db              *badger.DB
+	binary          bool
 	retentionSize   int64 // in bytes
 	retentionDays   int
 	mu              sync.RWMutex
@@ -56,17 +57,14 @@ func NewBadgerStorage(cfg Config) (*BadgerStorage, error) {
 	}
 
 	// Open Badger database
-	opts := badger.DefaultOptions(dbPath)
-	opts.Logger = nil      // Disable badger logging
-	opts.SyncWrites = true // Ensure writes are synced to disk
-
-	db, err := badger.Open(opts)
+	db, compact, err := openStorageDatabase(dbPath, false)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open badger db: %w", err)
 	}
 
 	s := &BadgerStorage{
 		db:              db,
+		binary:          compact,
 		retentionSize:   cfg.RetentionSize,
 		retentionDays:   cfg.RetentionDays,
 		cleanupInterval: 1000, // Run cleanup every 1000 writes
@@ -89,7 +87,7 @@ func NewBadgerStorage(cfg Config) (*BadgerStorage, error) {
 
 // Store saves a log entry
 func (s *BadgerStorage) Store(entry *LogEntry) error {
-	err := s.db.Update(func(tx *badger.Txn) error { return putEntry(tx, entry) })
+	err := s.db.Update(func(tx *badger.Txn) error { return s.putEntry(tx, entry) })
 	if err != nil {
 		return fmt.Errorf("failed to store entry: %w", err)
 	}
@@ -97,12 +95,12 @@ func (s *BadgerStorage) Store(entry *LogEntry) error {
 	return nil
 }
 
-func putEntry(tx *badger.Txn, entry *LogEntry) error {
+func (s *BadgerStorage) putEntry(tx *badger.Txn, entry *LogEntry) error {
 	// Generate key: log:{timestamp}:{id}
 	key := fmt.Sprintf("%s%d:%s", logPrefix, entry.Timestamp.UnixNano(), entry.ID)
 
 	// Serialize entry
-	data, err := entry.ToJSON()
+	data, err := serializeEntry(entry, s.binary)
 	if err != nil {
 		return fmt.Errorf("failed to serialize entry: %w", err)
 	}
@@ -180,7 +178,7 @@ func (s *BadgerStorage) QueryWithTimeRange(filter Filter, tr *TimeRange, limit, 
 
 			item := it.Item()
 			err := item.Value(func(val []byte) error {
-				entry, err := FromJSON(val)
+				entry, err := decodeStored(val)
 				if err != nil {
 					return nil // Skip invalid entries
 				}
@@ -235,7 +233,7 @@ func (s *BadgerStorage) GetStats() (Stats, error) {
 		for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
 			stats.TotalLogs++
 			err := it.Item().Value(func(val []byte) error {
-				entry, err := FromJSON(val)
+				entry, err := decodeStored(val)
 				if err != nil {
 					return nil // skip invalid entries
 				}
@@ -388,7 +386,7 @@ func (s *BadgerStorage) GetOldestNewest() (oldest, newest time.Time, err error) 
 		it.Seek(prefix)
 		if it.ValidForPrefix(prefix) {
 			err := it.Item().Value(func(val []byte) error {
-				entry, err := FromJSON(val)
+				entry, err := decodeStored(val)
 				if err != nil {
 					return err
 				}
@@ -409,7 +407,7 @@ func (s *BadgerStorage) GetOldestNewest() (oldest, newest time.Time, err error) 
 		it2.Seek(append(prefix, 0xFF))
 		if it2.ValidForPrefix(prefix) {
 			err := it2.Item().Value(func(val []byte) error {
-				entry, err := FromJSON(val)
+				entry, err := decodeStored(val)
 				if err != nil {
 					return err
 				}
@@ -487,7 +485,7 @@ func (s *BadgerStorage) DeleteByLevel(level string) (int, error) {
 		for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
 			item := it.Item()
 			err := item.Value(func(val []byte) error {
-				entry, err := FromJSON(val)
+				entry, err := decodeStored(val)
 				if err != nil {
 					return nil // Skip invalid entries
 				}
@@ -694,7 +692,7 @@ func (s *BadgerStorage) Scan(callback func(*LogEntry) error) error {
 		for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
 			item := it.Item()
 			err := item.Value(func(val []byte) error {
-				entry, err := FromJSON(val)
+				entry, err := decodeStored(val)
 				if err != nil {
 					return nil // Skip invalid entries
 				}
@@ -763,7 +761,7 @@ func (s *BadgerStorage) GetFields(start, end time.Time) ([]FieldInfo, error) {
 			}
 
 			err := it.Item().Value(func(val []byte) error {
-				entry, err := FromJSON(val)
+				entry, err := decodeStored(val)
 				if err != nil {
 					return nil // skip
 				}
@@ -858,7 +856,7 @@ func (s *BadgerStorage) Subscribe(filter Filter) (<-chan *LogEntry, func()) {
 					for it.Seek(append(prefix, 0xFF)); it.ValidForPrefix(prefix); it.Next() {
 						item := it.Item()
 						err := item.Value(func(val []byte) error {
-							entry, err := FromJSON(val)
+							entry, err := decodeStored(val)
 							if err != nil {
 								return nil
 							}

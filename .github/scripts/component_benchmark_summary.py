@@ -13,6 +13,8 @@ EXPECTED_CASES = (
     "Parse/DetectText", "Codec/Encode", "Codec/Decode", "Query/Parse",
     "Query/Match", "Storage/Store", "Storage/CommitSource16", "Storage/Query",
     "ParserTrials/JSON90", "ParserTrials/Mixed", "ParserTrials/Text70",
+    "StoredEnvelope/JSON/Encode", "StoredEnvelope/JSON/Decode",
+    "StoredEnvelope/Binary/Encode", "StoredEnvelope/Binary/Decode",
 )
 CORE_UNITS = ("ns/op", "B/op", "allocs/op")
 NAME = re.compile(r"Benchmark(.+?)(?:-[0-9]+)?\Z")
@@ -49,6 +51,8 @@ def parse_samples(lines, repeats, expected=EXPECTED_CASES):
         required = set(CORE_UNITS)
         if name.startswith("ParserTrials/"):
             required.add("MB/s")
+        if name.startswith("StoredEnvelope/"):
+            required.add("value_B/row")
         if not required <= row.keys():
             raise ValueError(f"{name} missing units {sorted(required - row.keys())}")
         if samples[name] and row.keys() != samples[name][0].keys():

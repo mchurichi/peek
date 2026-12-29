@@ -51,7 +51,7 @@ func (s *BadgerStorage) CommitSource(path string, previous, next []byte, entries
 			return ErrStaleCheckpoint
 		}
 		for _, entry := range entries {
-			if err := putEntry(tx, entry); err != nil {
+			if err := s.putEntry(tx, entry); err != nil {
 				return err
 			}
 		}

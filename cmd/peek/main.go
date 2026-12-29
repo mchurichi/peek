@@ -156,6 +156,7 @@ USAGE:
     peek --follow FILE [--follow GLOB]   Follow local files and browse history
     peek db reset-source --path FILE --force   Forget one checkpoint (keeps logs)
     peek db clean [OPTIONS]              Delete logs from database
+    peek db convert --output PATH --format binary|json   Copy and verify a closed DB
 
 COLLECT OPTIONS:
     --follow PATH          File or quoted glob (repeatable, replaces configured paths)
@@ -227,7 +228,7 @@ func validateNoPositionalArgs(args []string) error {
 
 func runDbCommand(args []string) error {
 	if len(args) == 0 {
-		fmt.Println("Usage: peek db [stats|clean|reset-source]")
+		fmt.Println("Usage: peek db [stats|clean|reset-source|convert]")
 		return fmt.Errorf("missing db subcommand")
 	}
 
@@ -237,11 +238,41 @@ func runDbCommand(args []string) error {
 		return resetSource(args[1:])
 	case "stats":
 		return runDbStats(args[1:])
+	case "convert":
+		return runDbConvert(args[1:])
 	case "clean":
 		return runDbClean(args[1:])
 	default:
 		return fmt.Errorf("unknown db subcommand: %s", subcommand)
 	}
+}
+
+func runDbConvert(args []string) error {
+	fs := flag.NewFlagSet("db convert", flag.ContinueOnError)
+	configPath := fs.String("config", "~/.peek/config.toml", "Path to config file")
+	dbPath := fs.String("db-path", "", "Source database path (overrides config)")
+	output := fs.String("output", "", "New destination directory (must not exist)")
+	format := fs.String("format", "binary", "Destination format: binary or json")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 || *output == "" || (*format != "binary" && *format != "json") {
+		return fmt.Errorf("usage: peek db convert [--db-path SOURCE] --output NEW_PATH [--format binary|json]")
+	}
+	cfg, err := config.Load(*configPath)
+	if err != nil {
+		return err
+	}
+	if *dbPath != "" {
+		cfg.Storage.DBPath = *dbPath
+	}
+	result, err := storage.ConvertDatabase(cfg.Storage.DBPath, *output, *format == "binary")
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Verified %d logs and %d metadata keys in %s (SHA-256 %s).\n", result.Logs, result.Metadata, *output, result.Digest)
+	fmt.Println("Source unchanged. To use the copy, point Peek at the new path explicitly.")
+	return nil
 }
 
 func runDbStats(args []string) error {
@@ -289,6 +320,7 @@ func runDbStats(args []string) error {
 	fmt.Println("Database Statistics")
 	fmt.Println("===================")
 	fmt.Printf("Path:          %s\n", db.GetDBPath())
+	fmt.Printf("Storage format: %s\n", db.StorageFormat())
 	fmt.Printf("Total logs:    %d\n", stats.TotalLogs)
 	fmt.Printf("Database size: %.2f MB\n", stats.DBSizeMB)
 	if !oldest.IsZero() {

@@ -179,7 +179,7 @@ For comparisons use a quiet Linux amd64 host (suggested reference: four cores, 8
 
 ### Benchmark artifacts
 
-The independent **CI: Component benchmarks** workflow runs on PR heads targeting main and on pushes to main. Linux runs all 15 benchmarks without the race detector. Each of three repetitions calibrates to a 500 ms target per operation type. The measurement step has five minutes within an eight-minute job. Execution errors or incomplete measurements fail that job. The tested `.github/scripts/component_benchmark_summary.py` helper validates the exact expected cases and repetition count plus required metric units; unit order is immaterial and optional custom metric columns are retained (with consistent units per case). Update its declared cases and tests deliberately when promoting additional benchmarks. It rejects malformed, missing and unexpected rows rather than publishing a misleading partial summary. Neither timing thresholds nor a dependency from the release or correctness workflows are configured.
+The independent **CI: Component benchmarks** workflow runs on PR heads targeting main and on pushes to main. Linux runs all 19 benchmarks without the race detector. Each of three repetitions calibrates to a 500 ms target per operation type. The measurement step has five minutes within an eight-minute job. Execution errors or incomplete measurements fail that job. The tested `.github/scripts/component_benchmark_summary.py` helper validates the exact expected cases and repetition count plus required metric units; unit order is immaterial and optional custom metric columns are retained (with consistent units per case). Update its declared cases and tests deliberately when promoting additional benchmarks. It rejects malformed, missing and unexpected rows rather than publishing a misleading partial summary. Neither timing thresholds nor a dependency from the release or correctness workflows are configured.
 
 To reproduce on Linux, start in the repository root on a device-backed filesystem. This command gives Go a fresh scratch directory on that volume. Go removes its temporary databases and the subshell removes the empty directory on exit.
 
@@ -190,7 +190,7 @@ To reproduce on Linux, start in the repository root on a device-backed filesyste
   export TMPDIR
   trap 'rmdir "$TMPDIR"' EXIT
   findmnt -T "$TMPDIR" -o SOURCE,FSTYPE,TARGET
-  GOMAXPROCS=$(nproc) mise exec -- go test -run '^$' -bench . -benchmem -count=3 -benchtime=500ms ./internal/benchmark
+  GOMAXPROCS=$(nproc) mise exec -- go test -p 1 -run '^$' -bench . -benchmem -count=3 -benchtime=500ms ./internal/benchmark ./pkg/storage
 )
 ```
 
@@ -311,3 +311,65 @@ Peek uses label-driven release automation in GitHub Actions:
 - Log export/download
 - TLS/HTTPS support
 - Additional log formats
+
+### Stored log envelope and conversion contract
+
+New databases use Badger's application-defined external magic 1 in the
+manifest and version-marked binary values for `log:` keys (JSON remains the
+encoding of arbitrary field values). Legacy databases use external magic 0 and
+continue writing JSON without migration. The existing key layout, checkpoint
+encoding and API JSON are unchanged. Read support for mixed values is retained
+inside a protected compact store. Older Peek versions using magic 0 fail to
+open a compact database before they can query, apply retention, clean, or
+advance a checkpoint. Never modify a Badger manifest directly or write binary
+values into a magic-0 store.
+
+`peek db convert --db-path SOURCE --output NEW_PATH [--format binary|json]`
+requires an offline, cleanly shut down source. On Linux/macOS, source Badger
+is locked read-only. Badger rejects read-only opens on Windows, so there Peek
+holds the same exclusive Windows LOCK handle as pinned Badger, copies the source
+files into a private temporary snapshot, and opens that snapshot with standard
+Badger locking. It never disables Badger's locks or opens the original
+read-write. All visible user keys are copied without invoking Peek retention.
+Log values are re-encoded; metadata values, user metadata and expiry are copied.
+The destination is staged under a random `.peek-convert-*` sibling directory
+on the destination filesystem. After flush and close, it is reopened (read-only
+on Linux/macOS, with ordinary Badger locking on Windows) and its sorted keys,
+public JSON record values and opaque metadata are hashed
+with framing and compared with the source; every output log must use the
+requested encoding. A verified copy is renamed to the new path; neither the
+source nor the configured path is changed. Conversion refuses an existing output
+path or a destination within the source. Do not concurrently start Peek on the
+destination path. Interrupted conversions before publication may leave the
+hidden stage for manual cleanup; after checking no conversion is running it
+can be removed. Re-run with a new destination if necessary. This is not an
+in-place migration or a power-loss guarantee. Allow enough free disk for the
+original plus a second complete database and temporary Badger overhead; Windows
+also requires a temporary complete source snapshot (allow for apparent file
+sizes, not just allocated disk blocks), removed after completion. Interrupted
+Windows conversions can leave a `.peek-convert-source-*` snapshot. There is no
+required full in-memory copy. Downgrading requires converting *the current*
+binary database to a fresh JSON directory before opening with an older binary.
+
+Four standard `BenchmarkStoredEnvelope` cases in `pkg/storage` compare legacy
+and compact encoders/decoders for the same 100 deterministic records with mixed
+sources and nested fields. They add average stored value bytes per row
+(`value_B/row`) to ns/op, B/op and allocs/op. Public `BenchmarkCodec` remains
+the independent API JSON benchmark. Use
+`mise exec -- go test -run '^$' -bench '^BenchmarkStoredEnvelope$' -benchmem ./pkg/storage`.
+Run `python3 scripts/experiments/storage-controlled.py BASELINE_BINARY VARIANT_BINARY --db-root /path/to/scratch-disk --inspect INSPECT_BINARY`
+for paired full-process ingestion and recovery. Build the read-only value
+accounting utility using `mise exec -- go build -o INSPECT_BINARY scripts/experiments/storage-values.go`.
+Use `--no-live-query` to isolate ingestion from concurrent queries while still
+checking complete persisted history and post-ingestion query latency.
+All fixtures are synthetic. Compare A/A variability against the A/B difference,
+and separate raw stored value bytes from physically allocated disk blocks.
+
+For an end-to-end upgrade rehearsal on Linux, use
+`python3 scripts/experiments/storage-upgrade.py OLD_RELEASE NEW_BINARY --db-root /path/to/scratch-disk`.
+This checks the actual older CLI's legacy and guarded-format behaviour, exact
+file offsets and stable record IDs after both conversions, an exact old-version
+query for a post-cutover stdin-only record, byte-level source integrity,
+interruption before publish, and old stats, clean, reset-source and
+normal launch rejection. It expects a checksum-verified historical release
+binary built against external magic 0.
