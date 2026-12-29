@@ -2,6 +2,7 @@ package parser
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/mchurichi/peek/pkg/storage"
@@ -29,6 +30,13 @@ func (d *Detector) Parse(line string) (*storage.LogEntry, error) {
 		// JSON Parse already validates the same object (or null) that CanParse
 		// probes. Reuse its result instead of decoding every JSON line twice.
 		if jsonParser, ok := parser.(*JSONParser); ok {
+			// A Go map accepts a JSON object or null, never a scalar or
+			// array. Reject impossible starts without allocating decoder
+			// errors; keep exact JSON whitespace and logfmt precedence.
+			trimmed := strings.TrimLeft(line, " \t\r\n")
+			if !strings.HasPrefix(trimmed, "{") && (!strings.HasPrefix(trimmed, "null") || strings.TrimRight(trimmed, " \t\r\n") != "null") {
+				continue
+			}
 			if entry, err := jsonParser.Parse(line); err == nil {
 				return entry, nil
 			}
