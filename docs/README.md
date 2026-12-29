@@ -173,6 +173,19 @@ Read ns/op, B/op and allocs/op per named operation. Setup and fixture checks run
 
 For comparisons use a quiet Linux amd64 host (suggested reference: four cores, 8 GiB RAM, local SSD). Record revision, Go version, CPU, GOMAXPROCS, resource limits, filesystem and cache conditions. Keep them fixed across repeated runs. Treat short smoke timings as execution checks only.
 
+### Browser log window experiment
+
+Issue #100 compares the existing full-DOM log list with viewport-windowed rendering after a live session exceeds 200 rows. The initial HTTP query and WebSocket snapshot remain capped at 100; the benchmark builds the larger client list by sending actual stdin events after the client subscribes. Expanded and focused rows, and rows spanned by an existing selection, remain mounted. The UI has no new dependencies. Browser Find and assistive technologies can inspect only mounted rows; application queries remain the way to search all stored logs.
+
+Build the two revisions separately with the same Go flags, install the existing Playwright test dependencies and Chromium, then run:
+
+```bash
+mise exec -- node e2e/benchmark-windowed.mjs /path/to/baseline/peek /path/to/variant/peek 1000 3
+mise exec -- npx playwright test e2e/windowed.spec.mjs
+```
+
+Optional environment variables: `CHROMIUM_BIN` for an existing Chromium executable, `PEEK_BENCH_PORT` for an isolated port (default 19213), and `PEEK_BENCH_SCREEN_DIR` for screenshots. The benchmark generates equal deterministic inputs, starts a fresh CLI and temporary database per sample, measures each 25-log batch until the logical count and newest displayed row match, and reports paired A/A and interleaved A/B samples. CDP script/layout/task durations, DOM count, and post-GC JS heap are browser metrics, not Go process memory. Scroll timings represent two animation frames after a scroll-to-position action. The browser benchmark is manual, not a CI timing gate. Run on a quiet host; keep viewport and Chromium fixed.
+
 ### Benchmark artifacts
 
 The independent **CI: Component benchmarks** workflow runs on PR heads targeting main and on pushes to main. Linux runs all 12 benchmarks without the race detector. Each of three repetitions calibrates to a 500 ms target per operation type. The measurement step has five minutes within an eight-minute job. Execution errors or incomplete measurements fail that job. Neither timing thresholds nor a dependency from the release or correctness workflows are configured.

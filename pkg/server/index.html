@@ -753,6 +753,12 @@
             display: contents;
         }
 
+        .log-window-spacer {
+            grid-column: 1 / -1;
+            width: 0;
+            pointer-events: none;
+        }
+
         .log-table-header > div {
             background: var(--peek-surface-1);
             color: var(--muted-foreground);
@@ -2684,13 +2690,13 @@
         }
 
         // Single log row pair (main + detail)
-        function LogRow(entry, isNew) {
-            const expanded = van.state(false)
+        function LogRow(entry, isNew, windowed) {
+            const expanded = van.state(windowed?.expanded || false)
             const level = entry.level ? entry.level.toUpperCase() : ""
             const levelClass = level || "NONE"
 
-            // Watch for expansion changes and restore scroll
-            van.derive(() => {
+            // Windowed rows use the viewport controller for scroll restoration.
+            if (!windowed) van.derive(() => {
                 const isExpanded = expanded.val
                 if (isExpanded && window.scrollPreserveValue > 0) {
                     requestAnimationFrame(() => {
@@ -2717,6 +2723,11 @@
                 e.preventDefault()
                 const container = logContainerEl
                 const currentScroll = container?.scrollTop || 0
+                if (windowed) {
+                    expanded.val = !expanded.val
+                    windowed.onExpand(expanded.val, currentScroll)
+                    return
+                }
                 const savedScroll = globalScrollPreserve || currentScroll
                 if (savedScroll > 0) {
                     window.scrollPreserveValue = savedScroll
@@ -2889,6 +2900,165 @@
             return headerEl
         }
 
+        // Windowed rendering only for accumulated live sessions. Small snapshots
+        // retain the existing full DOM / native find behaviour.
+        const LOG_WINDOW_THRESHOLD = 200
+        function WindowedRows(bodyEl, initialExpanded) {
+            let entries = [], cols = null
+            let rowHeight = 34
+            let frame = 0, targetScroll = null, followEnd = false
+            let mounted = new Map()
+            let spacers = new Map()
+            const expandedIds = new Set(initialExpanded)
+            const detailHeights = new Map()
+            const resize = new ResizeObserver(() => schedule())
+            const container = logContainerEl
+            resize.observe(container)
+            resize.observe(logTableEl)
+            container.addEventListener('scroll', onScroll, {passive: true})
+
+            function onScroll() { schedule() }
+            function schedule(scroll = null, end = false) {
+                if (scroll !== null || end) {
+                    targetScroll = scroll
+                    followEnd = end
+                }
+                if (!frame) frame = requestAnimationFrame(draw)
+            }
+
+            function draw() {
+                frame = 0
+                // Existing cells report the actual CSS density height; expanded
+                // details stay mounted and their real height contributes to offsets.
+                const sample = bodyEl.querySelector('.log-row > .col-time')
+                const measured = sample?.getBoundingClientRect().height
+                if (measured > 0) rowHeight = measured
+                for (const [id, pair] of mounted) {
+                    if (expandedIds.has(id)) {
+                        const h = pair.detail.getBoundingClientRect().height
+                        if (h > 0) detailHeights.set(id, h)
+                    }
+                }
+
+                const headerHeight = logTableEl.querySelector('.log-table-header').offsetHeight
+                const viewport = Math.max(container.clientHeight - headerHeight, rowHeight)
+                const total = entries.length * rowHeight +
+                    entries.reduce((sum, e) => sum + (detailHeights.get(e.id) || 0), 0)
+                const scroll = followEnd ? Math.max(0, total - viewport) :
+                    Math.min(targetScroll ?? container.scrollTop, Math.max(0, total - viewport))
+                const lower = Math.max(0, scroll - viewport)
+                const upper = scroll + 2 * viewport
+                const focused = document.activeElement?.closest('.log-row, .detail-row')
+                const focusedId = focused?.classList.contains('detail-row')
+                    ? focused.previousElementSibling?.dataset.id : focused?.dataset.id
+
+                const selection = window.getSelection()
+                function selectedId(node) {
+                    const el = node?.nodeType === 1 ? node : node?.parentElement
+                    const row = el?.closest('.log-row, .detail-row')
+                    return row?.classList.contains('detail-row')
+                        ? row.previousElementSibling?.dataset.id : row?.dataset.id
+                }
+                const selectionIds = selection && !selection.isCollapsed
+                    ? [selectedId(selection.anchorNode), selectedId(selection.focusNode)] : []
+                const selectionIndices = selectionIds.map(id => entries.findIndex(e => e.id === id))
+                const keepSelection = selectionIndices.length === 2 && selectionIndices.every(i => i >= 0)
+
+                let pos = 0, skipped = 0
+                const nodes = [], nextMounted = new Map(), nextSpacers = new Map()
+                function flushSpacer() {
+                    if (!skipped) return
+                    // Spacer keys use the number of preceding logical rows, so
+                    // unchanged portions retain nodes and don't disturb focus.
+                    const key = nodes.length
+                    let spacer = spacers.get(key)
+                    if (!spacer) {
+                        spacer = div({class: 'log-window-spacer', 'aria-hidden': 'true'})
+                    }
+                    spacer.style.height = skipped + 'px'
+                    nodes.push(spacer)
+                    nextSpacers.set(key, spacer)
+                    skipped = 0
+                }
+
+                for (let i = 0; i < entries.length; i++) {
+                    const entry = entries[i], id = entry.id
+                    const height = rowHeight + (detailHeights.get(id) || 0)
+                    const inSelection = keepSelection &&
+                        i >= Math.min(...selectionIndices) && i <= Math.max(...selectionIndices)
+                    const visible = pos + height >= lower && pos <= upper
+                    pos += height
+                    if (!visible && !expandedIds.has(id) && focusedId !== id && !inSelection) {
+                        skipped += height
+                        continue
+                    }
+                    flushSpacer()
+                    let pair = mounted.get(id)
+                    if (!pair || pair.entry !== entry || pair.cols !== cols) {
+                        if (pair) resize.unobserve(pair.detail)
+                        const [main, detail] = LogRow(entry, false, {
+                            expanded: expandedIds.has(id),
+                            onExpand(open, saved) {
+                                if (open) expandedIds.add(id)
+                                else {
+                                    expandedIds.delete(id)
+                                    detailHeights.delete(id)
+                                }
+                                window.scrollPreserveValue = 0
+                                schedule(saved)
+                            },
+                        })
+                        pair = {entry, cols, main, detail}
+                        resize.observe(detail)
+                    }
+                    nextMounted.set(id, pair)
+                    nodes.push(pair.main, pair.detail)
+                }
+                flushSpacer()
+                // Reconcile in place: never replace a row which just remains in view.
+                const wanted = new Set(nodes)
+                for (const child of [...bodyEl.children]) {
+                    if (!wanted.has(child)) child.remove()
+                }
+                let cursor = bodyEl.firstChild
+                for (const node of nodes) {
+                    if (node !== cursor) bodyEl.insertBefore(node, cursor)
+                    cursor = node.nextSibling
+                }
+                for (const [id, pair] of mounted) {
+                    if (nextMounted.get(id) !== pair) resize.unobserve(pair.detail)
+                }
+                mounted = nextMounted
+                spacers = nextSpacers
+                if (followEnd) container.scrollTop = container.scrollHeight
+                else if (targetScroll !== null) container.scrollTop = scroll
+                targetScroll = null
+                followEnd = false
+            }
+
+            return {
+                update(nextEntries, nextCols, scroll, end) {
+                    entries = nextEntries
+                    cols = nextCols
+                    const ids = new Set(entries.map(e => e.id))
+                    for (const id of expandedIds) {
+                        if (!ids.has(id)) {
+                            expandedIds.delete(id)
+                            detailHeights.delete(id)
+                        }
+                    }
+                    schedule(scroll, end)
+                },
+                destroy() {
+                    cancelAnimationFrame(frame)
+                    resize.disconnect()
+                    container.removeEventListener('scroll', onScroll)
+                    bodyEl.textContent = ''
+                    return new Set(expandedIds)
+                },
+            }
+        }
+
         // Table body — incremental append, full rebuild on query/column change
         function LogTableBody() {
             const bodyEl = document.createElement("div")
@@ -2900,10 +3070,15 @@
             let lastLogCount = 0  // track log count to detect new logs
             let preserveScroll = 0  // preserve scroll position across rebuilds
             let lastStatusVal = ""
+            let windowed = null
+            let lastDensity = null
 
             van.derive(() => {
                 const entries = logs.val
                 const cols = pinned.val
+                const densityVal = density.val
+                const densityChanged = densityVal !== lastDensity
+                lastDensity = densityVal
                 const statusVal = (emptyMessage.val || statusText.val || "").trim()
 
                 // Force full rebuild when logs change or pinned columns change
@@ -2911,6 +3086,41 @@
                 const logsChanged = entries !== lastLogRef
                 const newLogsAdded = entries.length > lastLogCount
                 const statusChanged = statusVal !== lastStatusVal
+
+                // The initial HTTP/WS snapshot is capped at 100. Window only
+                // long-lived sessions, preserving the existing small-list path.
+                if (logContainerEl && typeof ResizeObserver === "function" && entries.length > LOG_WINDOW_THRESHOLD) {
+                    if (!windowed) {
+                        for (const row of bodyEl.querySelectorAll('.detail-row.visible')) {
+                            expandedIds.add(row.previousElementSibling?.dataset.id)
+                        }
+                        windowed = WindowedRows(bodyEl, expandedIds)
+                        expandedIds.clear()
+                    }
+                    let saved = null
+                    if ((pinnedChanged && !newLogsAdded) ||
+                        (logsChanged && !pinnedChanged && (!autoScroll.val || window.scrollPreserveValue > 0))) {
+                        saved = window.scrollPreserveValue || logContainerEl.scrollTop
+                        window.scrollPreserveValue = 0
+                    }
+                    if (logsChanged || pinnedChanged || densityChanged) {
+                        windowed.update(entries, cols, saved, saved === null && autoScroll.val && newLogsAdded)
+                    }
+                    lastLogRef = entries
+                    lastPinnedRef = cols
+                    lastLogCount = entries.length
+                    lastStatusVal = statusVal
+                    return
+                }
+                if (windowed) {
+                    // Leaving the window (e.g. sliding-window pruning) must
+                    // capture the scroll before the spacers are removed.
+                    if (!autoScroll.val || pinnedChanged || window.scrollPreserveValue > 0) {
+                        window.scrollPreserveValue = window.scrollPreserveValue || logContainerEl.scrollTop
+                    }
+                    for (const id of windowed.destroy()) expandedIds.add(id)
+                    windowed = null
+                }
 
                 // If only status changed while empty, update placeholder text without full rebuild
                 if (!logsChanged && !pinnedChanged && entries.length === 0 && statusChanged) {
