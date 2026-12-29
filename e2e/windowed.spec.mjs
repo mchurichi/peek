@@ -85,6 +85,22 @@ test('long live sessions keep all logical rows accessible while windowing the DO
     await expect(selected).not.toHaveClass(/expanded/);
     expect(Math.abs((await getScroll(page))-expandedScroll)).toBeLessThanOrEqual(30);
 
+    // Keyboard focus and a text selection remain on an existing logical row,
+    // even if the scroll window moves away.
+    await selected.locator('.row-copy-btn').focus();
+    await setScroll(page,999999);
+    await expect(selected.locator('.row-copy-btn')).toBeFocused();
+    await setScroll(page,expandedScroll);
+    await page.locator('.search-editor-input').focus();
+    await selected.locator('.col-msg-text').evaluate(el => {
+      const range=document.createRange();
+      range.selectNodeContents(el);
+      const selection=window.getSelection();selection.removeAllRanges();selection.addRange(range);
+    });
+    await setScroll(page,999999);
+    expect(await page.evaluate(() => window.getSelection().toString())).toBe(message);
+    await page.evaluate(() => window.getSelection().removeAllRanges());
+
     // Viewport/density changes should rematerialise the correct logical region.
     await page.setViewportSize({width:390,height:844});
     await page.locator('.density-btn').first().click();

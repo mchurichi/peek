@@ -2942,8 +2942,8 @@
 
                 const headerHeight = logTableEl.querySelector('.log-table-header').offsetHeight
                 const viewport = Math.max(container.clientHeight - headerHeight, rowHeight)
-                const total = entries.length * rowHeight +
-                    entries.reduce((sum, e) => sum + (detailHeights.get(e.id) || 0), 0)
+                let total = entries.length * rowHeight
+                for (const id of expandedIds) total += detailHeights.get(id) || 0
                 const scroll = followEnd ? Math.max(0, total - viewport) :
                     Math.min(targetScroll ?? container.scrollTop, Math.max(0, total - viewport))
                 const lower = Math.max(0, scroll - viewport)
@@ -3040,11 +3040,13 @@
                 update(nextEntries, nextCols, scroll, end) {
                     entries = nextEntries
                     cols = nextCols
-                    const ids = new Set(entries.map(e => e.id))
-                    for (const id of expandedIds) {
-                        if (!ids.has(id)) {
-                            expandedIds.delete(id)
-                            detailHeights.delete(id)
+                    if (expandedIds.size) {
+                        const ids = new Set(entries.map(e => e.id))
+                        for (const id of expandedIds) {
+                            if (!ids.has(id)) {
+                                expandedIds.delete(id)
+                                detailHeights.delete(id)
+                            }
                         }
                     }
                     schedule(scroll, end)
@@ -3076,7 +3078,7 @@
             van.derive(() => {
                 const entries = logs.val
                 const cols = pinned.val
-                const densityVal = density.val
+                const densityVal = entries.length > LOG_WINDOW_THRESHOLD ? density.val : null
                 const densityChanged = densityVal !== lastDensity
                 lastDensity = densityVal
                 const statusVal = (emptyMessage.val || statusText.val || "").trim()
