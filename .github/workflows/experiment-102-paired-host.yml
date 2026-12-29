@@ -69,7 +69,7 @@ jobs:
           root="$RUNNER_TEMP/peek-paired"
           taskset -c "$PAIRED_CPUS" python3 -B candidate/scripts/experiments/adaptive-batch-controlled.py --root "$root" --base "$root/peek-baseline" query256="$root/peek-candidate" --records 20000 --queries 0 --aa 3 --pairs 5 |
             tee "$root/headless.jsonl" |
-            python3 -u -c 'import json,sys; [print("PAIR_RESULT_HEADLESS "+json.dumps({k:v for k,v in json.loads(l).items() if k!="raw_queries"}),separators=(",",":")),flush=True) for l in sys.stdin]'
+            python3 -u -c 'import json,sys; [print("PAIR_RESULT_HEADLESS "+json.dumps({k:v for k,v in json.loads(l).items() if k!="raw_queries"}),flush=True) for l in sys.stdin]'
           test "$(wc -l < "$root/headless.jsonl")" -eq 19
           sha256sum "$root/headless.jsonl"
       - name: Query stress 20k logs (3 AA, 5 AB, 24 fixed queries)
@@ -80,6 +80,6 @@ jobs:
           root="$RUNNER_TEMP/peek-paired"
           taskset -c "$PAIRED_CPUS" python3 -B candidate/scripts/experiments/adaptive-batch-controlled.py --root "$root" --base "$root/peek-baseline" query256="$root/peek-candidate" --records 20000 --queries 24 --interval .05 --aa 3 --pairs 5 |
             tee "$root/stress.jsonl" |
-            python3 -u -c 'import json,sys; [print("PAIR_RESULT_STRESS "+json.dumps({k:v for k,v in json.loads(l).items() if k!="raw_queries"}),separators=(",",":")),flush=True) for l in sys.stdin]'
+            python3 -u -c 'import json,sys; [print("PAIR_RESULT_STRESS "+json.dumps({k:v for k,v in json.loads(l).items() if k!="raw_queries"}),flush=True) for l in sys.stdin]'
           test "$(wc -l < "$root/stress.jsonl")" -eq 19
           sha256sum "$root/stress.jsonl"
