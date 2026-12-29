@@ -1525,59 +1525,9 @@
             } catch (e) { console.error("Fields error:", e) }
         }
 
-        let globalScrollPreserve = 0  // Global to store scroll before any user interaction
-        
-        // Make scrollPreserveValue accessible from window for testing
-        if (typeof window !== 'undefined') {
-            window.scrollPreserveValue = 0
-        }
-        
-        // Initialize scroll preservation mechanism
-        function initScrollPreservation() {
-            if (!logContainerEl) return
-            
-            // Watch for detail row expansions via class changes
-            const detailRowObserver = new MutationObserver((mutations) => {
-                for (const mutation of mutations) {
-                    if (mutation.type === 'attributes' && mutation.attributeName === 'class') {
-                        const target = mutation.target
-                        if (target.classList.contains('detail-row') && window.scrollPreserveValue > 0) {
-                            const isVisible = target.classList.contains('visible')
-                            if (isVisible && !mutation.oldValue?.includes('visible')) {
-                                if (logContainerEl) {
-                                    logContainerEl.scrollTop = window.scrollPreserveValue
-                                    requestAnimationFrame(() => {
-                                        logContainerEl.scrollTop = window.scrollPreserveValue
-                                        requestAnimationFrame(() => {
-                                            logContainerEl.scrollTop = window.scrollPreserveValue
-                                        })
-                                    })
-                                }
-                            }
-                        }
-                    }
-                }
-            })
-            
-            detailRowObserver.observe(logContainerEl, {
-                attributes: true,
-                attributeOldValue: true,
-                subtree: true,
-                attributeFilter: ['class']
-            })
-        }
-        
-        // Listen for any click on log rows to preserve scroll
-        if (typeof window !== 'undefined') {
-            window.addEventListener('mousedown', (e) => {
-                if (e.target.closest('.log-row, .col-chevron, .field-key')) {
-                    if (logContainerEl) {
-                        globalScrollPreserve = logContainerEl.scrollTop
-                        window.scrollPreserveValue = logContainerEl.scrollTop
-                    }
-                }
-            }, { capture: true })
-        }
+        // Explicit one-shot scroll position requested by field filters or
+        // column drag. Ordinary appends and expansion keep their own position.
+        window.scrollPreserveValue = 0
 
         // ──────────────────────────────────────────
         // Actions
@@ -1609,7 +1559,6 @@
             // Preserve scroll across the query rebuild
             if (logContainerEl) {
                 window.scrollPreserveValue = logContainerEl.scrollTop
-                globalScrollPreserve = logContainerEl.scrollTop
             }
             executeQuery()
         }
@@ -1629,7 +1578,6 @@
             }
             if (logContainerEl) {
                 window.scrollPreserveValue = logContainerEl.scrollTop
-                globalScrollPreserve = logContainerEl.scrollTop
             }
             executeQuery()
         }
@@ -2635,6 +2583,7 @@
                 // Key cell
                 const keyEl = document.createElement('button')
                 keyEl.className = 'field-key' + (isPinned ? ' pinned' : '')
+                keyEl.dataset.field = k
                 keyEl.title = isPinned ? `"${k}" is pinned as column` : `Click to pin "${k}" as column`
                 const pinIcon = document.createElement('span')
                 pinIcon.className = 'pin-icon'
@@ -2683,80 +2632,77 @@
             return grid
         }
 
-        // Single log row pair (main + detail)
-        function LogRow(entry, isNew) {
-            const expanded = van.state(false)
+        // Stable row pair. Main text remains in the DOM for browser Find,
+        // keyboard navigation and selection. Hidden fields are built only on
+        // expansion, and existing row nodes survive live appends.
+        function LogRow(entry, cols, initiallyExpanded = false) {
+            let expanded = initiallyExpanded
             const level = entry.level ? entry.level.toUpperCase() : ""
-            const levelClass = level || "NONE"
+            const mainRow = div({class: "log-row", "data-id": entry.id})
+            const detailRow = div({class: "detail-row"})
 
-            // Watch for expansion changes and restore scroll
-            van.derive(() => {
-                const isExpanded = expanded.val
-                if (isExpanded && window.scrollPreserveValue > 0) {
-                    requestAnimationFrame(() => {
-                        if (logContainerEl) {
-                            logContainerEl.scrollTop = window.scrollPreserveValue
-                            requestAnimationFrame(() => {
-                                logContainerEl.scrollTop = window.scrollPreserveValue
-                            })
-                        }
-                    })
+            function renderExpansion() {
+                mainRow.classList.toggle('expanded', expanded)
+                detailRow.classList.toggle('visible', expanded)
+                chevron.classList.toggle('expanded', expanded)
+                chevron.setAttribute('aria-expanded', String(expanded))
+                chevron.replaceChildren(icon(expanded ? 'chevronDown' : 'chevronRight'))
+                if (expanded && !detailRow.firstChild) {
+                    detailRow.appendChild(FieldsTable(entry))
+                } else if (!expanded) {
+                    detailRow.replaceChildren()
                 }
-            })
+            }
 
-            // Main row wrapper (display: contents, children become grid items)
-            const mainRow = div({
-                class: () => `log-row${isNew ? " new" : ""}${expanded.val ? " expanded" : ""}`,
-                "data-id": entry.id,
-            })
-            
-            // Shared toggle function for row expansion
             function toggleExpand(e) {
-                // Ignore clicks on buttons and other actionable elements
                 if (e.target.closest('button, .copy-btn, a')) return
                 e.preventDefault()
                 const container = logContainerEl
-                const currentScroll = container?.scrollTop || 0
-                const savedScroll = globalScrollPreserve || currentScroll
-                if (savedScroll > 0) {
-                    window.scrollPreserveValue = savedScroll
+                const scroll = container?.scrollTop || 0
+                expanded = !expanded
+                renderExpansion()
+                // Grid expansion is synchronous; no delayed restoration can
+                // override a newer scroll gesture.
+                if (container) container.scrollTop = scroll
+                window.scrollPreserveValue = 0
+            }
+
+            const chevron = div({class: 'col-chevron', role: 'button', tabIndex: 0,
+                'aria-label': 'Toggle log details', onclick: toggleExpand,
+                onkeydown: e => { if (e.key === 'Enter' || e.key === ' ') toggleExpand(e) }
+            })
+            van.add(mainRow, chevron,
+                div({class: "col-time", onclick: toggleExpand}, fmtTime(entry.timestamp)),
+                div({class: "col-level", onclick: toggleExpand},
+                    span({class: `level-badge level-${level || "NONE"}`}, level || '—')),
+                div({class: "col-msg", onclick: toggleExpand},
+                    span({class: "col-msg-text"}, entry.message),
+                    button({class: "copy-btn row-copy-btn", title: "Copy log line",
+                        onclick: e => { e.stopPropagation(); copyToClipboard(entry.raw || entry.message || '', 'Copied log line') }
+                    }, icon('copy'))
+                )
+            )
+
+            function updateColumns(nextCols) {
+                // Preserve message, copy, chevron, and expanded detail nodes.
+                // Only the cells whose layout changed are replaced.
+                for (const cell of mainRow.querySelectorAll('.pinned-val')) cell.remove()
+                const fields = nextCols.length ? queryFields(entry) : null
+                for (const col of nextCols) {
+                    van.add(mainRow, div({class: "pinned-val", title: col, onclick: toggleExpand},
+                        String(fields[col] ?? "")))
                 }
-                expanded.val = !expanded.val
-            }
-            
-            // Chevron cell
-            const chevron = div({class: () => 'col-chevron' + (expanded.val ? ' expanded' : ''), onclick: toggleExpand},
-                () => expanded.val ? icon('chevronDown') : icon('chevronRight')
-            )
-            van.add(mainRow, chevron)
-            
-            // Fixed columns
-            van.add(mainRow, div({class: "col-time", onclick: toggleExpand}, fmtTime(entry.timestamp)))
-
-            // Level badge
-            const levelBadge = span({class: `level-badge level-${levelClass}`}, level || '\u2014')
-            van.add(mainRow, div({class: "col-level", onclick: toggleExpand}, levelBadge))
-
-            van.add(mainRow, div({class: "col-msg", onclick: toggleExpand},
-                span({class: "col-msg-text"}, entry.message),
-                button({class: "copy-btn row-copy-btn", title: "Copy log line",
-                    onclick: e => { e.stopPropagation(); copyToClipboard(entry.raw || entry.message || '', 'Copied log line') }
-                }, icon('copy'))
-            ))
-
-            // Pinned columns
-            for (const col of pinned.val) {
-                const val = String(queryFields(entry)[col] ?? "")
-                van.add(mainRow, div({class: "pinned-val", title: col, onclick: toggleExpand}, val))
+                for (const key of detailRow.querySelectorAll('.field-key')) {
+                    const field = key.dataset.field
+                    const isPinned = nextCols.includes(field)
+                    key.classList.toggle('pinned', isPinned)
+                    key.title = isPinned ? `"${field}" is pinned as column` : `Click to pin "${field}" as column`
+                }
             }
 
-            // Detail row (spans all columns)
-            const detailRow = div(
-                {class: () => `detail-row${expanded.val ? " visible" : ""}`},
-                FieldsTable(entry)
-            )
-
-            return [mainRow, detailRow]
+            renderExpansion()
+            updateColumns(cols)
+            return {entry, main: mainRow, detail: detailRow, updateColumns, get expanded() { return expanded }}
         }
 
         // Table header with reactive pinned columns
@@ -2859,7 +2805,6 @@
                             // Use scroll position saved at dragstart
                             if (logContainerEl && dragScrollPos > 0) {
                                 window.scrollPreserveValue = dragScrollPos
-                                globalScrollPreserve = dragScrollPos
                             }
                             const cols = [...pinned.val]
                             const fromIdx = cols.indexOf(dragSrcCol)
@@ -2889,129 +2834,98 @@
             return headerEl
         }
 
-        // Table body — incremental append, full rebuild on query/column change
+        // Reconcile an immutable snapshot against the existing row nodes.
+        // Ordinary live appends no longer tear down the full (and growing)
+        // table. A query replacement may reuse an ID with different data, in
+        // which case rebuild that row and carry over its expanded state.
         function LogTableBody() {
             const bodyEl = document.createElement("div")
             bodyEl.className = "log-table-body"
-            const renderedIds = new Set()
-            let lastLogRef = null  // track array identity for full resets
-            let lastPinnedRef = null  // track pinned columns for full resets
-            const expandedIds = new Set()  // track expanded rows across rebuilds
-            let lastLogCount = 0  // track log count to detect new logs
-            let preserveScroll = 0  // preserve scroll position across rebuilds
-            let lastStatusVal = ""
+            let rendered = new Map()
+            let lastLogRef = null, lastPinnedRef = null, lastStatusVal = ""
+            let lastLogCount = 0
 
             van.derive(() => {
                 const entries = logs.val
                 const cols = pinned.val
                 const statusVal = (emptyMessage.val || statusText.val || "").trim()
-
-                // Force full rebuild when logs change or pinned columns change
-                const pinnedChanged = cols !== lastPinnedRef
                 const logsChanged = entries !== lastLogRef
+                const pinnedChanged = cols !== lastPinnedRef
                 const newLogsAdded = entries.length > lastLogCount
-                const statusChanged = statusVal !== lastStatusVal
+                if (!logsChanged && !pinnedChanged && (entries.length || statusVal === lastStatusVal)) return
 
-                // If only status changed while empty, update placeholder text without full rebuild
-                if (!logsChanged && !pinnedChanged && entries.length === 0 && statusChanged) {
-                    const empty = bodyEl.querySelector(".empty-state")
-                    if (empty) {
-                        const headline = statusVal.length > 0 ? statusVal : "No logs found"
-                        const subline  = statusVal.length > 0 ? "Fix the query and try again" : "Try a different query"
-                        empty.innerHTML = `<strong style="color:#888;">${headline}</strong><br>${subline}`
-                    }
-                    lastStatusVal = statusVal
-                    return
-                }
-                
-                // Always save current scroll position BEFORE any changes
-                // Prefer window.scrollPreserveValue if set (e.g., from column drag or field filter click)
-                if (logContainerEl && pinnedChanged && !newLogsAdded) {
-                    preserveScroll = window.scrollPreserveValue > 0 ? window.scrollPreserveValue : logContainerEl.scrollTop
-                    window.scrollPreserveValue = 0  // Reset after use
-                } else if (logContainerEl && logsChanged && !pinnedChanged && (!autoScroll.val || window.scrollPreserveValue > 0)) {
-                    preserveScroll = window.scrollPreserveValue > 0 ? window.scrollPreserveValue : logContainerEl.scrollTop
-                    window.scrollPreserveValue = 0  // Reset after use
-                }
-                
+                const container = logContainerEl
+                const requested = window.scrollPreserveValue
+                const follow = newLogsAdded && autoScroll.val && !requested
+                const scroll = requested || container?.scrollTop || 0
+                window.scrollPreserveValue = 0
+
+                lastLogRef = entries
                 lastPinnedRef = cols
                 lastLogCount = entries.length
                 lastStatusVal = statusVal
 
-                if (logsChanged || pinnedChanged || (entries.length === 0 && statusChanged)) {
-                    // Save expanded state before rebuild
-                    bodyEl.querySelectorAll(".detail-row.visible").forEach(r => {
-                        const mainRow = r.previousElementSibling
-                        if (mainRow?.dataset?.id) expandedIds.add(mainRow.dataset.id)
-                    })
-
-                    bodyEl.innerHTML = ""
-                    renderedIds.clear()
-                    lastLogRef = entries
-
-                    if (entries.length === 0) {
-                        const status = statusVal
-                        const showStatus = status.length > 0
-                        const emptyDiv = document.createElement("div")
-                        emptyDiv.className = "empty-state"
-                        emptyDiv.style.cssText = "grid-column: 1 / -1; text-align:center; padding:3rem; color:#666;"
-                        const headline = showStatus ? status : "No logs found"
-                        const subline  = showStatus ? "Fix the query and try again" : "Try a different query"
-                        emptyDiv.innerHTML = `<strong style="color:#888;">${headline}</strong><br>${subline}`
-                        bodyEl.appendChild(emptyDiv)
-                        return
+                if (!entries.length) {
+                    rendered.clear()
+                    let empty = bodyEl.querySelector('.empty-state')
+                    if (!empty) {
+                        empty = div({class: 'empty-state',
+                            style: 'grid-column: 1 / -1; text-align:center; padding:3rem; color:#666;'})
+                        bodyEl.replaceChildren(empty)
                     }
+                    const headline = document.createElement('strong')
+                    headline.style.color = '#888'
+                    headline.textContent = statusVal || 'No logs found'
+                    empty.replaceChildren(headline, document.createElement('br'),
+                        document.createTextNode(statusVal ? 'Fix the query and try again' : 'Try a different query'))
+                    return
+                }
 
-                    for (const entry of entries) {
-                        if (renderedIds.has(entry.id)) continue
-                        renderedIds.add(entry.id)
-                        const wasExpanded = expandedIds.has(entry.id)
-                        const [mainRow, detailRow] = LogRow(entry, false)
-                        if (wasExpanded) {
-                            // Restore expanded state: trigger the chevron click
-                            mainRow.querySelector('.col-chevron')?.click()
-                        }
-                        bodyEl.appendChild(mainRow)
-                        bodyEl.appendChild(detailRow)
+                bodyEl.querySelector('.empty-state')?.remove()
+                const next = new Map()
+                for (const entry of entries) {
+                    if (next.has(entry.id)) continue
+                    let pair = rendered.get(entry.id)
+                    if (!pair || pair.entry !== entry) {
+                        pair = LogRow(entry, cols, pair?.expanded)
+                    } else if (pinnedChanged) {
+                        pair.updateColumns(cols)
                     }
-                    // Clear saved state after restore
-                    expandedIds.clear()
+                    next.set(entry.id, pair)
+                }
 
-                    // Restore scroll position if only columns changed (not new logs)
-                    if (((pinnedChanged && !newLogsAdded) || (logsChanged && !pinnedChanged && (!autoScroll.val || preserveScroll > 0))) && preserveScroll > 0 && logContainerEl) {
-                        setTimeout(() => {
-                            if (logContainerEl) {
-                                logContainerEl.scrollTop = preserveScroll
-                                preserveScroll = 0
-                            }
-                        }, 0)
-                    }
-                    // Only auto-scroll if new logs were added and auto-scroll is enabled
-                    else if (autoScroll.val && newLogsAdded && logContainerEl) {
-                        preserveScroll = 0  // Reset when auto-scrolling
-                        requestAnimationFrame(() => {
-                            logContainerEl.scrollTop = logContainerEl.scrollHeight
-                        })
-                    }
-                } else {
-                    // Same array ref (shouldn't happen with immutable updates, but handle gracefully)
-                    for (const entry of entries) {
-                        if (renderedIds.has(entry.id)) continue
-                        renderedIds.add(entry.id)
-                        const [mainRow, detailRow] = LogRow(entry, true)
-                        bodyEl.appendChild(mainRow)
-                        bodyEl.appendChild(detailRow)
-                    }
-
-                    // Auto-scroll for incremental additions
-                    if (autoScroll.val && logContainerEl) {
-                        requestAnimationFrame(() => {
-                            logContainerEl.scrollTop = logContainerEl.scrollHeight
-                        })
+                // Remove obsolete nodes before reconciling order. Surviving
+                // rows in their existing order are never detached, preserving
+                // browser selection, Find, focused controls and open details.
+                for (const [id, pair] of rendered) {
+                    if (next.get(id) !== pair) {
+                        pair.main.remove()
+                        pair.detail.remove()
                     }
                 }
-            })
+                let cursor = bodyEl.firstChild
+                const appended = document.createDocumentFragment()
+                for (const pair of next.values()) {
+                    if (cursor === null) {
+                        appended.append(pair.main, pair.detail)
+                    } else {
+                        if (pair.main !== cursor) {
+                            bodyEl.insertBefore(pair.main, cursor)
+                            bodyEl.insertBefore(pair.detail, cursor)
+                        }
+                        cursor = pair.detail.nextSibling
+                    }
+                }
+                if (appended.firstChild) bodyEl.appendChild(appended)
+                rendered = next
 
+                // Restore in the same update, rather than queuing a callback
+                // that may later override a user's scrollbar movement.
+                if (container) {
+                    if (follow) container.scrollTop = container.scrollHeight
+                    else container.scrollTop = scroll
+                }
+            })
             return bodyEl
         }
 
@@ -3027,9 +2941,6 @@
                 div({class: "table-wrapper"}, tableDiv),
             )
             logContainerEl = container
-            
-            // Initialize scroll preservation observer
-            setTimeout(() => initScrollPreservation(), 0)
             
             return container
         }

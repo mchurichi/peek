@@ -33,6 +33,7 @@ applyTo: '**/*.js,**/*.mjs,**/*.cjs,**/index.html'
 - Column widths are controlled via `gridTemplateColumns` on the grid container
 - Column pinning: users click field keys in expanded detail rows
 - Column resize: drag handles on column headers manipulate `gridTemplateColumns`
+- Retain existing row nodes on appends and update only affected pinned columns; materialize detail fields on expansion and discard them on collapse. Keep every logical main row attached for document search and keyboard navigation. Keep focus/selection on surviving rows.
 
 ### Scroll Preservation
 

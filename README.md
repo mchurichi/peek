@@ -301,6 +301,8 @@ peek db clean --level DEBUG --force
 
 ## Query Syntax
 
+Live records remain available in the page; expand a log row to see its fields. The row chevron supports Enter or Space. Use Peek's search box to query all stored logs, including fields and records outside the displayed snapshot.
+
 Peek supports ElasticSearch Lucene query syntax:
 
 ```
