@@ -97,6 +97,7 @@ func (s *Server) Listen(port int) (net.Listener, error) {
 	// API endpoints
 	mux.HandleFunc("/health", s.handleHealth)
 	mux.HandleFunc("/stats", s.handleStats)
+	mux.HandleFunc("GET /retention", s.handleRetention)
 	mux.HandleFunc("/query", s.handleQuery)
 	mux.HandleFunc("/fields", s.handleFields)
 	mux.HandleFunc("/logs", s.handleWebSocket)
@@ -170,6 +171,14 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(response)
 }
 
+// handleRetention is an inexpensive cached snapshot; unlike /stats it does
+// not enumerate or decode logs, so the browser can poll it while idle.
+func (s *Server) handleRetention(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(s.storage.RetentionStatus())
+}
+
 // handleStats handles GET /stats
 func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	stats, err := s.storage.GetStats()
@@ -182,6 +191,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		"total_logs": stats.TotalLogs,
 		"db_size_mb": stats.DBSizeMB,
 		"levels":     stats.Levels,
+		"retention":  stats.Retention,
 	}
 
 	w.Header().Set("Content-Type", "application/json")

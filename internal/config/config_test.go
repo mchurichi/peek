@@ -214,6 +214,7 @@ func TestParseSize(t *testing.T) {
 		want    int64
 		wantErr bool
 	}{
+		{name: "zero disables size retention", sizeStr: "0", want: 0, wantErr: false},
 		{
 			name:    "1GB",
 			sizeStr: "1GB",

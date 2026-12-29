@@ -19,15 +19,15 @@ const (
 
 // BadgerStorage implements log storage with Badger
 type BadgerStorage struct {
-	db              *badger.DB
-	retentionSize   int64 // in bytes
-	retentionDays   int
-	mu              sync.RWMutex
-	writeCount      int
-	cleanupInterval int
-	cleanupChan     chan struct{}
-	doneChan        chan struct{}
-	workers         sync.WaitGroup
+	db            *badger.DB
+	retentionSize int64 // in bytes
+	retentionDays int
+	mu            sync.RWMutex
+	maintenanceMu sync.Mutex
+	retention     *retentionState
+	cleanupChan   chan struct{}
+	doneChan      chan struct{}
+	workers       sync.WaitGroup
 }
 
 // CompactionResult describes a compaction run.
@@ -56,9 +56,7 @@ func NewBadgerStorage(cfg Config) (*BadgerStorage, error) {
 	}
 
 	// Open Badger database
-	opts := badger.DefaultOptions(dbPath)
-	opts.Logger = nil      // Disable badger logging
-	opts.SyncWrites = true // Ensure writes are synced to disk
+	opts := retentionOptions(dbPath, cfg.RetentionSize)
 
 	db, err := badger.Open(opts)
 	if err != nil {
@@ -66,66 +64,52 @@ func NewBadgerStorage(cfg Config) (*BadgerStorage, error) {
 	}
 
 	s := &BadgerStorage{
-		db:              db,
-		retentionSize:   cfg.RetentionSize,
-		retentionDays:   cfg.RetentionDays,
-		cleanupInterval: 1000, // Run cleanup every 1000 writes
-		cleanupChan:     make(chan struct{}, 1),
-		doneChan:        make(chan struct{}),
+		db:            db,
+		retentionSize: cfg.RetentionSize,
+		retentionDays: cfg.RetentionDays,
+		cleanupChan:   make(chan struct{}, 1),
+		doneChan:      make(chan struct{}),
 	}
 
-	// Run initial cleanup
-	if err := s.enforceRetention(); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("failed to enforce retention: %w", err)
-	}
-
-	// Start background cleanup worker
+	s.retention = newRetention(cfg.RetentionSize, cfg.RetentionDays, opts, db.RunValueLogGC)
+	// One bounded startup pass, then continue in background. Measurement
+	// failures are observable and block admission rather than destroying data
+	// or preventing the user from inspecting/cleaning an existing database.
+	_ = s.enforceRetention()
 	s.workers.Go(s.cleanupWorker)
-	s.workers.Go(func() { _ = db.RunValueLogGC(0.5) })
+	s.wakeCleanup()
 
 	return s, nil
 }
 
-// Store saves a log entry
+// encodedEntry preserves the existing key and JSON value format. Encoding
+// before admission avoids a second serialization solely to measure write size.
+type encodedEntry struct{ key, value []byte }
+
+func encodeEntry(entry *LogEntry) (encodedEntry, error) {
+	key := []byte(fmt.Sprintf("%s%d:%s", logPrefix, entry.Timestamp.UnixNano(), entry.ID))
+	data, err := entry.ToJSON()
+	if err != nil {
+		return encodedEntry{}, fmt.Errorf("failed to serialize entry: %w", err)
+	}
+	return encodedEntry{key: key, value: data}, nil
+}
+func (e encodedEntry) bytes() int64 { return int64(len(e.key) + len(e.value) + 64) }
 func (s *BadgerStorage) Store(entry *LogEntry) error {
-	err := s.db.Update(func(tx *badger.Txn) error { return putEntry(tx, entry) })
+	e, err := encodeEntry(entry)
+	if err != nil {
+		return err
+	}
+	n := e.bytes()
+	if err := s.reserveWrite(n); err != nil {
+		return err
+	}
+	err = s.db.Update(func(tx *badger.Txn) error { return tx.Set(e.key, e.value) })
+	s.finishWrite(n, err == nil)
 	if err != nil {
 		return fmt.Errorf("failed to store entry: %w", err)
 	}
-	s.afterCommit(1)
 	return nil
-}
-
-func putEntry(tx *badger.Txn, entry *LogEntry) error {
-	// Generate key: log:{timestamp}:{id}
-	key := fmt.Sprintf("%s%d:%s", logPrefix, entry.Timestamp.UnixNano(), entry.ID)
-
-	// Serialize entry
-	data, err := entry.ToJSON()
-	if err != nil {
-		return fmt.Errorf("failed to serialize entry: %w", err)
-	}
-
-	return tx.Set([]byte(key), data)
-}
-
-func (s *BadgerStorage) afterCommit(count int) {
-	s.mu.Lock()
-	before := s.writeCount
-	s.writeCount += count
-	shouldCleanup := before/s.cleanupInterval != s.writeCount/s.cleanupInterval
-	s.mu.Unlock()
-	if shouldCleanup {
-		// Use a channel to prevent multiple concurrent cleanups
-		select {
-		case s.cleanupChan <- struct{}{}:
-			// Cleanup will be handled by background worker
-		default:
-			// Cleanup already in progress, skip
-		}
-	}
-
 }
 
 // Query retrieves log entries based on filters
@@ -261,114 +245,9 @@ func (s *BadgerStorage) GetStats() (Stats, error) {
 	// Get DB size
 	lsm, vlog := s.db.Size()
 	stats.DBSizeMB = float64(lsm+vlog) / (1024 * 1024)
+	stats.Retention = s.RetentionStatus()
 
 	return stats, nil
-}
-
-// enforceRetention removes old entries based on retention policy
-func (s *BadgerStorage) enforceRetention() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	// Check size-based retention
-	lsm, vlog := s.db.Size()
-	currentSize := lsm + vlog
-
-	if s.retentionSize > 0 && currentSize > s.retentionSize {
-		// Delete oldest entries
-		return s.deleteOldestEntries(int(float64(currentSize-s.retentionSize) * 1.2)) // Delete 20% more to have buffer
-	}
-
-	// Check time-based retention
-	if s.retentionDays > 0 {
-		cutoff := time.Now().AddDate(0, 0, -s.retentionDays)
-		return s.deleteEntriesOlderThan(cutoff)
-	}
-
-	return nil
-}
-
-// deleteOldestEntries deletes approximately targetBytes worth of oldest entries
-func (s *BadgerStorage) deleteOldestEntries(targetBytes int) error {
-	var keysToDelete [][]byte
-	deletedSize := 0
-
-	err := s.db.View(func(txn *badger.Txn) error {
-		opts := badger.DefaultIteratorOptions
-		opts.PrefetchValues = true
-		it := txn.NewIterator(opts)
-		defer it.Close()
-
-		prefix := []byte(logPrefix)
-		for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
-			item := it.Item()
-			keysToDelete = append(keysToDelete, item.KeyCopy(nil))
-			deletedSize += int(item.EstimatedSize())
-
-			if deletedSize >= targetBytes {
-				break
-			}
-		}
-
-		return nil
-	})
-
-	if err != nil {
-		return err
-	}
-
-	// Delete keys in batches
-	return s.db.Update(func(txn *badger.Txn) error {
-		for _, key := range keysToDelete {
-			if err := txn.Delete(key); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-}
-
-// deleteEntriesOlderThan deletes entries older than the cutoff time
-func (s *BadgerStorage) deleteEntriesOlderThan(cutoff time.Time) error {
-	cutoffNano := cutoff.UnixNano()
-	var keysToDelete [][]byte
-
-	err := s.db.View(func(txn *badger.Txn) error {
-		opts := badger.DefaultIteratorOptions
-		opts.PrefetchValues = false
-		it := txn.NewIterator(opts)
-		defer it.Close()
-
-		prefix := []byte(logPrefix)
-		for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
-			key := string(it.Item().Key())
-			// Extract timestamp from key: log:{timestamp}:{id}
-			parts := strings.SplitN(key[len(logPrefix):], ":", 2)
-			if len(parts) >= 1 {
-				var ts int64
-				fmt.Sscanf(parts[0], "%d", &ts)
-				if ts < cutoffNano {
-					keysToDelete = append(keysToDelete, it.Item().KeyCopy(nil))
-				}
-			}
-		}
-
-		return nil
-	})
-
-	if err != nil {
-		return err
-	}
-
-	// Delete keys in batches
-	return s.db.Update(func(txn *badger.Txn) error {
-		for _, key := range keysToDelete {
-			if err := txn.Delete(key); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
 }
 
 // GetOldestNewest returns the oldest and newest timestamps in the database
@@ -427,162 +306,85 @@ func (s *BadgerStorage) GetOldestNewest() (oldest, newest time.Time, err error) 
 	return oldest, newest, err
 }
 
-// DeleteAll deletes all log entries from the database
+// deleteMatching scans and removes bounded batches under the maintenance
+// mutex. Ordinary queries and ingestion use Badger's own transactions.
+func (s *BadgerStorage) deleteMatching(match func(*badger.Item) (bool, error)) (int, error) {
+	s.maintenanceMu.Lock()
+	defer s.maintenanceMu.Unlock()
+	var cursor []byte
+	count := 0
+	for {
+		var keys []retentionKey
+		var matchErr error
+		next, more, err := s.scanChunk(cursor, func(item *badger.Item) bool {
+			ok, e := match(item)
+			if e != nil {
+				matchErr = e
+				return false
+			}
+			if ok {
+				keys = append(keys, retentionKey{key: item.KeyCopy(nil)})
+			}
+			return len(keys) < deleteLimit
+		})
+		if err != nil {
+			return count, err
+		}
+		if matchErr != nil {
+			return count, matchErr
+		}
+		c, b, err := s.deleteKeys(keys)
+		count += c
+		s.retention.debt += b
+		if b > 0 {
+			s.retention.resetSizeScan()
+		}
+		if err != nil {
+			return count, err
+		}
+		if !more {
+			return count, nil
+		}
+		cursor = next
+	}
+}
+
 func (s *BadgerStorage) DeleteAll() (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	count := 0
-	var keysToDelete [][]byte
-
-	// Collect all log keys
-	err := s.db.View(func(txn *badger.Txn) error {
-		opts := badger.DefaultIteratorOptions
-		opts.PrefetchValues = false
-		it := txn.NewIterator(opts)
-		defer it.Close()
-
-		logPrefixBytes := []byte(logPrefix)
-		for it.Seek(logPrefixBytes); it.ValidForPrefix(logPrefixBytes); it.Next() {
-			keysToDelete = append(keysToDelete, it.Item().KeyCopy(nil))
-			count++
-		}
-
-		return nil
-	})
-
-	if err != nil {
-		return 0, err
-	}
-
-	// Delete all keys in batches
-	err = s.db.Update(func(txn *badger.Txn) error {
-		for _, key := range keysToDelete {
-			if err := txn.Delete(key); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-
-	return count, err
+	return s.deleteMatching(func(*badger.Item) (bool, error) { return true, nil })
 }
 
-// DeleteByLevel deletes all log entries with the specified level
 func (s *BadgerStorage) DeleteByLevel(level string) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	count := 0
-	var keysToDelete [][]byte
-
-	// Collect keys for entries with the specified level
-	err := s.db.View(func(txn *badger.Txn) error {
-		opts := badger.DefaultIteratorOptions
-		opts.PrefetchValues = true
-		it := txn.NewIterator(opts)
-		defer it.Close()
-
-		prefix := []byte(logPrefix)
-		for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
-			item := it.Item()
-			err := item.Value(func(val []byte) error {
-				entry, err := FromJSON(val)
-				if err != nil {
-					return nil // Skip invalid entries
-				}
-
-				if entry.Level == level {
-					keysToDelete = append(keysToDelete, item.KeyCopy(nil))
-					count++
-				}
-
-				return nil
-			})
-			if err != nil {
-				return err
+	return s.deleteMatching(func(item *badger.Item) (matched bool, err error) {
+		err = item.Value(func(val []byte) error {
+			entry, e := FromJSON(val)
+			if e == nil {
+				matched = entry.Level == level
 			}
-		}
-
-		return nil
+			return nil
+		})
+		return
 	})
-
-	if err != nil {
-		return 0, err
-	}
-
-	// Delete all keys
-	err = s.db.Update(func(txn *badger.Txn) error {
-		for _, key := range keysToDelete {
-			if err := txn.Delete(key); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-
-	return count, err
 }
 
-// DeleteOlderThan deletes all log entries older than the cutoff time
 func (s *BadgerStorage) DeleteOlderThan(cutoff time.Time) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	cutoffNano := cutoff.UnixNano()
-	var keysToDelete [][]byte
-	count := 0
-
-	err := s.db.View(func(txn *badger.Txn) error {
-		opts := badger.DefaultIteratorOptions
-		opts.PrefetchValues = false
-		it := txn.NewIterator(opts)
-		defer it.Close()
-
-		prefix := []byte(logPrefix)
-		for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
-			key := string(it.Item().Key())
-			// Extract timestamp from key: log:{timestamp}:{id}
-			parts := strings.SplitN(key[len(logPrefix):], ":", 2)
-			if len(parts) >= 1 {
-				var ts int64
-				fmt.Sscanf(parts[0], "%d", &ts)
-				if ts < cutoffNano {
-					keysToDelete = append(keysToDelete, it.Item().KeyCopy(nil))
-					count++
-				}
-			}
-		}
-
-		return nil
+	n := cutoff.UnixNano()
+	return s.deleteMatching(func(item *badger.Item) (bool, error) {
+		ts, ok := timestampFromLogKey(item.Key())
+		return ok && ts < n, nil
 	})
-
-	if err != nil {
-		return 0, err
-	}
-
-	// Delete keys in batches
-	err = s.db.Update(func(txn *badger.Txn) error {
-		for _, key := range keysToDelete {
-			if err := txn.Delete(key); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-
-	return count, err
 }
 
 // CompactDatabase runs garbage collection to reclaim disk space
 func (s *BadgerStorage) CompactDatabase() error {
+	s.maintenanceMu.Lock()
+	defer s.maintenanceMu.Unlock()
 	return s.db.RunValueLogGC(0.5)
 }
 
 // CompactDatabaseFully runs value-log GC until there is nothing left to rewrite.
 func (s *BadgerStorage) CompactDatabaseFully() (CompactionResult, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.maintenanceMu.Lock()
+	defer s.maintenanceMu.Unlock()
 
 	var res CompactionResult
 	lsmBefore, vlogBefore := s.db.Size()
@@ -631,23 +433,12 @@ func (s *BadgerStorage) Sync() error {
 	return s.db.Sync()
 }
 
-// cleanupWorker runs in the background and handles cleanup requests
-func (s *BadgerStorage) cleanupWorker() {
-	for {
-		select {
-		case <-s.cleanupChan:
-			s.enforceRetention()
-		case <-s.doneChan:
-			return
-		}
-	}
-}
-
 // Stats represents storage statistics
 type Stats struct {
-	TotalLogs int            `json:"total_logs"`
-	DBSizeMB  float64        `json:"db_size_mb"`
-	Levels    map[string]int `json:"levels"`
+	TotalLogs int             `json:"total_logs"`
+	DBSizeMB  float64         `json:"db_size_mb"`
+	Levels    map[string]int  `json:"levels"`
+	Retention RetentionStatus `json:"retention"`
 }
 
 // Filter represents a query filter

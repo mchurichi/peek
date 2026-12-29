@@ -164,7 +164,7 @@ COLLECT OPTIONS:
     --all                  Show all historic logs alongside new ones (default: only current session)
     --config FILE          Path to config file (default: ~/.peek/config.toml)
     --db-path PATH         Database path (default: ~/.peek/db)
-    --retention-size SIZE  Max storage (e.g., 1GB, 500MB)
+    --retention-size SIZE  Disk usage target (e.g., 1GB, 500MB; 0 disables size trimming)
     --retention-days DAYS  Max age of logs (e.g., 7, 30)
     --format FORMAT        auto | json | logfmt (default: auto)
     --port PORT            HTTP port for web UI (default: 8080)
@@ -290,7 +290,21 @@ func runDbStats(args []string) error {
 	fmt.Println("===================")
 	fmt.Printf("Path:          %s\n", db.GetDBPath())
 	fmt.Printf("Total logs:    %d\n", stats.TotalLogs)
-	fmt.Printf("Database size: %.2f MB\n", stats.DBSizeMB)
+	fmt.Printf("Database size (Badger estimate): %.2f MiB\n", stats.DBSizeMB)
+	fmt.Printf("On-disk allocation (sample):    %.2f MiB\n", float64(stats.Retention.PhysicalBytes)/(1024*1024))
+	fmt.Printf("Filesystem free (sample):       %.2f MiB\n", float64(stats.Retention.FreeBytes)/(1024*1024))
+	if stats.Retention.Pressure {
+		fmt.Printf("Storage paused: %s\n", stats.Retention.Reason)
+	}
+	if stats.Retention.MeasurementError != "" {
+		fmt.Printf("Disk measurement: %s\n", stats.Retention.MeasurementError)
+	}
+	if stats.Retention.CleanupError != "" {
+		fmt.Printf("Retention: %s\n", stats.Retention.CleanupError)
+	}
+	if stats.Retention.GCError != "" {
+		fmt.Printf("GC: %s\n", stats.Retention.GCError)
+	}
 	if !oldest.IsZero() {
 		fmt.Printf("Oldest entry:  %s\n", oldest.Format(time.RFC3339))
 	}
@@ -586,8 +600,25 @@ loop:
 				log.Printf("Skipping invalid stdin line: %v", err)
 				continue
 			}
-			if err = pipe.Commit("", nil, nil, []*storage.LogEntry{e}); err != nil {
-				log.Printf("Stdin store failed: %v", err)
+			// Retain this exact parsed record while pressure prevents durable
+			// admission. The unbuffered scanner stops consuming the pipe,
+			// propagating backpressure instead of silently skipping a line.
+			err = pipe.Commit("", nil, nil, []*storage.LogEntry{e})
+			for errors.Is(err, storage.ErrStoragePressure) {
+				select {
+				case <-shutdownSignals:
+					result = fmt.Errorf("stdin stopped with an uncommitted record: %w", err)
+					break loop
+				case serveResult := <-serveErr:
+					result = errors.Join(serveResult, fmt.Errorf("stdin stopped with an uncommitted record: %w", err))
+					break loop
+				case <-time.After(500 * time.Millisecond):
+					err = pipe.Commit("", nil, nil, []*storage.LogEntry{e})
+				}
+			}
+			if err != nil {
+				result = fmt.Errorf("stdin store failed (record not acknowledged): %w", err)
+				break loop
 			}
 		}
 	}

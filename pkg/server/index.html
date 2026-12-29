@@ -1204,6 +1204,7 @@
         const pinned      = van.state([])     // pinned column field names
         const query       = van.state("")
         const wsStatus    = van.state("disconnected")
+        const storageWarning = van.state({text:"",title:""})
         const statusText  = van.state("")
         const totalCount  = van.state(0)
         const autoScroll  = van.state(true)
@@ -1507,6 +1508,18 @@
                 stopSlidingTimer()
                 setTimeout(connectWebSocket, 3000)
             }
+        }
+
+        async function loadRetentionStatus() {
+            try {
+                const res = await fetch("/retention", {cache:"no-store"})
+                if (!res.ok) return
+                const data = await res.json()
+                const title = [data.reason,data.cleanup_error,data.gc_error,data.measurement_error].filter(Boolean).join("; ")
+                const text = data.pressure ? "Storage paused" : title ? "Storage warning" : ""
+                if (storageWarning.val.text !== text || storageWarning.val.title !== title)
+                    storageWarning.val = {text,title}
+            } catch (_) { /* Connection status is shown separately. */ }
         }
 
         async function loadStats() {
@@ -2089,6 +2102,11 @@
                     div({class: 'peek-logo'}, icon('eye', 'logo-icon'), span({class: 'peek-logo-title'}, 'Peek')),
                 ),
                 div({class: 'peek-header-right'},
+                    span({class:'storage-warning',role:'status',
+                        hidden:() => !storageWarning.val.text,
+                        title:() => storageWarning.val.title,
+                        style:'color:var(--level-warn-fg);font-size:.8rem;white-space:nowrap'},
+                        () => storageWarning.val.text),
                     countEl,
                     densityPill,
                     themeBtn,
@@ -3012,6 +3030,8 @@
         van.add(document.body, App())
         connectWebSocket()
         loadStats()
+        loadRetentionStatus()
+        setInterval(() => { if (!document.hidden) loadRetentionStatus() }, 5000)
         fetchFields()
         executeQuery()
     </script>

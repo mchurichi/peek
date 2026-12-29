@@ -157,6 +157,35 @@ Peek tracks up to 32 primary paths and 64 retained file handles. Unavailable inp
 
 Retention and `peek db clean` remove logs and **preserve file positions**. Old event timestamps can cause imported records to expire under the normal retention policy. Changing the database starts an independent collection history.
 
+#### Automatic retention and disk pressure
+
+The default policy retains up to seven days of event timestamps and targets
+1 GB of local disk allocation, with both limits applied independently. Set
+`--retention-days 0` to disable age expiry, or `--retention-size 0` to disable
+size trimming. Peek periodically checks retention even while idle, removes
+the oldest eligible log records in bounded batches, and tries to reclaim
+unused value-log space. Checkpoints are never removed by automatic retention.
+
+The size setting is a **disk usage target, not an exact filesystem quota**.
+Badger's active write log, metadata and temporary compaction files can make
+actual allocation larger than the target. Peek does not repeatedly erase a
+viable live history merely to compensate for obsolete or temporary files.
+It pauses new durable writes at a higher admission watermark or if the
+filesystem's free-space reserve is threatened. The file follower retries
+without advancing its checkpoint; piped input pauses while the same record
+awaits storage. If interrupted while a stdin record is uncommitted, Peek
+reports it as such instead of silently acknowledging it. Remove unrelated
+disk usage or increase the target if pressure persists. Badger cannot always
+reclaim an active segment while idle; a graceful stop/reopen may reclaim
+space after normal engine compaction.
+
+`peek db stats` distinguishes Badger's estimate from sampled actual on-disk
+allocation and free space. `GET /retention` reports current watermarks,
+cleanup/GC status and any pause/error; the web UI shows a warning when
+storage is paused or maintenance fails. Already displayed live rows may
+remain visible until a fresh query; expired/evicted history is removed
+from durable storage.
+
 To re-import one current file, stop Peek and run:
 
 ```bash
@@ -222,7 +251,7 @@ Options:
   --all                  Show all historic logs alongside new ones (default: fresh mode)
   --config FILE          Path to config file (default: ~/.peek/config.toml)
   --db-path PATH         Database path (default: ~/.peek/db)
-  --retention-size SIZE  Max storage (e.g., 1GB, 500MB)
+  --retention-size SIZE  Disk usage target (e.g., 1GB, 500MB; 0 disables size trimming)
   --retention-days DAYS  Max age of logs (default: 7)
   --format FORMAT        auto | json | logfmt (default: auto)
   --port PORT            HTTP port for embedded web UI (default: 8080)

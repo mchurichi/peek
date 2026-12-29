@@ -67,7 +67,9 @@ internal/config/config.go  TOML config, defaults, size parsing
 pkg/parser/detector.go     Auto-detection of log formats (JSON, logfmt)
 pkg/parser/parser.go       JSON and logfmt parsers
 pkg/storage/types.go       LogEntry struct, FieldInfo struct, Filter interface, Stats
-pkg/storage/badger.go      BadgerDB: Store, Query, Scan, GetFields, retention
+pkg/storage/badger.go      BadgerDB: Store, Query, Scan, GetFields
+pkg/storage/retention.go   Bounded age/size worker, disk admission and GC
+pkg/storage/disk_*.go      Platform disk allocation/free-space probes
 pkg/query/lucene.go        Lucene query parser (AND/OR/NOT, field:value, wildcards, ranges)
 pkg/server/server.go       HTTP server, /query, /fields, WebSocket /logs, broadcast
 pkg/server/index.html      Web UI (embedded via //go:embed)
@@ -182,6 +184,7 @@ BadgerDB keys: `log:{timestamp_nano}:{id}` — enables time-range key seeking.
 - **No VanJS state mutation**: always replace (`logs.val = [...logs.val, entry]`)
 - **Filter interface**: new query features must implement `Match(*LogEntry) bool`
 - **BadgerDB key format**: maintain `log:{timestamp_nano}:{id}` — time-range optimizations depend on it
+- **Retention safety**: measure physical filesystem allocation separately from cached Badger size; keep age and size independent and delete only bounded oldest `log:` keys. Reserve storage before durable writes; pressure never advances a checkpoint or acknowledges rejected stdin. Treat the high watermark as an admission bound, not a hard quota. Avoid per-log filesystem walks or query locks around maintenance.
 - **File recovery**: commit file records and byte progress in one synced Badger transaction. Publish only after commit. Preserve checkpoints during log retention and cleaning. See `docs/README.md` for the generation and gap contract.
 - **New UI features need E2E tests** following the existing Playwright pattern
 - **Run Go and test commands via mise**: use `mise exec -- ...` for `go`, `node`, and `npm` commands documented here
