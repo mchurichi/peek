@@ -221,7 +221,7 @@ func (p *parser) parsePrimary() (Filter, error) {
 			return &WildcardFilter{Field: field, Pattern: value, re: re}, nil
 		}
 
-		return &FieldFilter{Field: field, Value: value, Exact: false}, nil
+		return &parsedContainsFilter{field: field, needle: strings.ToLower(value)}, nil
 	}
 
 	// Strip boost from bare keyword
@@ -232,7 +232,7 @@ func (p *parser) parsePrimary() (Filter, error) {
 
 	// Bare quoted phrase — search message and fields for the phrase
 	if len(token) >= 2 && token[0] == '"' && token[len(token)-1] == '"' {
-		return &KeywordFilter{Keyword: token[1 : len(token)-1]}, nil
+		return parsedKeywordFilter(strings.ToLower(token[1 : len(token)-1])), nil
 	}
 
 	// Check for comparison operator: field > value, field >= value, etc.
@@ -249,7 +249,7 @@ func (p *parser) parsePrimary() (Filter, error) {
 	p.pos = savedPos
 
 	// Keyword search (searches message and fields)
-	return &KeywordFilter{Keyword: token}, nil
+	return parsedKeywordFilter(strings.ToLower(token)), nil
 }
 
 // extractRegex extracts the regex string from a value that starts with "/".
@@ -576,27 +576,40 @@ type FieldFilter struct {
 }
 
 func (f *FieldFilter) Match(entry *storage.LogEntry) bool {
-	var value string
-
-	// Check special fields
-	switch f.Field {
-	case "level":
-		value = entry.Level
-	case "message":
-		value = entry.Message
-	default:
-		// Check in Fields map
-		if v, ok := entry.QueryField(f.Field); ok {
-			value = fmt.Sprintf("%v", v)
-		} else {
-			return false
-		}
+	value, ok := fieldValue(entry, f.Field)
+	if !ok {
+		return false
 	}
-
 	if f.Exact {
 		return value == f.Value
 	}
 	return strings.Contains(strings.ToLower(value), strings.ToLower(f.Value))
+}
+
+// fieldValue preserves the original special-field and application-field resolution.
+func fieldValue(entry *storage.LogEntry, field string) (string, bool) {
+	switch field {
+	case "level":
+		return entry.Level, true
+	case "message":
+		return entry.Message, true
+	default:
+		if v, ok := entry.QueryField(field); ok {
+			return fmt.Sprintf("%v", v), true
+		}
+		return "", false
+	}
+}
+
+// Parsed filters are private and immutable; normalize only the query needle.
+// Public mutable FieldFilter/KeywordFilter values still read their fields on every Match.
+type parsedContainsFilter struct {
+	field, needle string
+}
+
+func (f *parsedContainsFilter) Match(entry *storage.LogEntry) bool {
+	value, ok := fieldValue(entry, f.field)
+	return ok && strings.Contains(strings.ToLower(value), f.needle)
 }
 
 // KeywordFilter searches across message and fields
@@ -605,8 +618,16 @@ type KeywordFilter struct {
 }
 
 func (f *KeywordFilter) Match(entry *storage.LogEntry) bool {
-	keyword := strings.ToLower(f.Keyword)
+	return matchKeyword(entry, strings.ToLower(f.Keyword))
+}
 
+type parsedKeywordFilter string
+
+func (f parsedKeywordFilter) Match(entry *storage.LogEntry) bool {
+	return matchKeyword(entry, string(f))
+}
+
+func matchKeyword(entry *storage.LogEntry, keyword string) bool {
 	// Search in message
 	if strings.Contains(strings.ToLower(entry.Message), keyword) {
 		return true
