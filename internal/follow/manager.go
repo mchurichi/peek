@@ -27,7 +27,7 @@ type Manager struct {
 	dbPath          string
 	sources         map[string]*source
 	open            map[string]*cursor
-	buf, verify     [chunkSize]byte
+	buf, verify     [catchUpChunk]byte
 	discoveryErrors []string
 	snapshot        atomic.Value
 	archiveCheck    map[string]time.Time
@@ -363,7 +363,7 @@ func (m *Manager) updateStatus() {
 	}
 	slices.SortFunc(rows, func(a, b status) int { return strings.Compare(a.Path, b.Path) })
 	data, _ := json.Marshal(map[string]any{"sources": rows, "discovery_errors": m.discoveryErrors, "open": len(m.open),
-		"limits": map[string]int{"sources": maxSources, "open": maxOpen, "readers": 1, "queue": 0, "line_bytes": maxLine, "chunk_bytes": chunkSize, "batch_records": batchRecords}})
+		"limits": map[string]int{"sources": maxSources, "open": maxOpen, "readers": 1, "queue": 0, "line_bytes": maxLine, "chunk_bytes": chunkSize, "batch_records": batchRecords, "catch_up_chunk_bytes": catchUpChunk, "catch_up_batch_records": catchUpRecords}})
 	m.snapshot.Store(data)
 }
 

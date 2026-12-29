@@ -65,7 +65,7 @@ A gap is a historical warning. `offset` and `observed_end` refer to the affected
 
 ### Bounds and lifecycle
 
-- One scheduler reads one 64 KiB chunk or up to 256 lines per generation per round. There is no unbounded producer queue. Synchronous commits pause the reader. A blocked filesystem call can delay the whole scheduler, so use local regular files.
+- One scheduler normally reads one 64 KiB chunk or up to 256 lines per generation per round. With exactly one tracked source and one open generation, a backlog of at least 128 KiB allows one 128 KiB / 512-line catch-up round. The reader does not wait to fill a batch; multi-source and rotation fairness keep the ordinary cap. There is no unbounded producer queue. Synchronous commits pause the reader. A blocked filesystem call can delay the whole scheduler, so use local regular files.
 - Up to 32 tracked paths and 64 retained file descriptors, plus temporary inspection handles. The file line limit is 256 KiB before LF. Discovery expands globs in memory, so target specific directories.
 - Up to 4,096 directory entries per sibling scan, a numeric anchor up to 128, 128 excluded identities, 64 generations per source (including the active file) and the latest 32 gap details plus a total count. Incomplete initial inventories disable inference. Checkpoints for inactive primary paths remain until explicitly reset. Very old generations outside the history window may no longer be recoverable.
 - Shutdown stops scheduling reads, waits for the current transaction, closes descriptors, shuts down HTTP and WebSockets, and syncs and closes storage. The stdin scanner cannot hold the database open while blocked on an idle pipe.
