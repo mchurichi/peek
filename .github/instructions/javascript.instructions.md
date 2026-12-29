@@ -69,7 +69,7 @@ The wrapper delegates to Playwright Test. Do not run specs as standalone Node sc
 ### New UI features need E2E tests
 
 - Every user-visible UI feature must have at least one E2E assertion.
-- Preserve scroll position, safe field filtering (including escaped source metadata) and existing UI preferences.
+- Preserve scroll position, safe field filtering (including escaped source metadata) and existing UI preferences. For the #99 transport trial, guard SSE subscriptions by controller identity so aborted streams or timers cannot update current state; keep WS default for baseline comparison.
 - Follow the issue-first and documentation review rules in `AGENTS.md`. Update affected user documentation and applicable agent instructions in the same PR.
 
 ## Release automation scripts (.github/scripts/)

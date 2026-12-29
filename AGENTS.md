@@ -70,6 +70,7 @@ pkg/storage/types.go       LogEntry struct, FieldInfo struct, Filter interface, 
 pkg/storage/badger.go      BadgerDB: Store, Query, Scan, GetFields, retention
 pkg/query/lucene.go        Lucene query parser (AND/OR/NOT, field:value, wildcards, ranges)
 pkg/server/server.go       HTTP server, /query, /fields, WebSocket /logs, broadcast
+pkg/server/sse.go          Experimental POST /logs/sse transport in #99 branch
 pkg/server/index.html      Web UI (embedded via //go:embed)
 playwright.config.mjs      Playwright Test runner config (Chromium, retries, artifacts)
 e2e/run.sh                 Compatibility wrapper for Playwright Test invocations
@@ -126,6 +127,7 @@ stdin or file follower → internal/ingest → BadgerDB (~/.peek/db)
                               ├─ GET  /fields (distinct field names + top values)
                               ├─ POST /query
                               ├─ WS   /logs (real-time)
+                              ├─ POST /logs/sse (#99 trial only)
                               └─ Web UI (embedded)
 ```
 
@@ -171,6 +173,8 @@ BadgerDB keys: `log:{timestamp_nano}:{id}` — enables time-range key seeking.
 - Screenshots: `/tmp/peek-test-*.png`
 
 ## Critical Rules
+
+- **Transport experiment #99 only**: preserve the original default WS and opt-in SSE route for A/B, identical subscriptions, bounded queues and post-commit publication, fresh snapshot on reconnect (not a durable replay), and no raw event-timestamp cursor. See developer docs for benchmark commands and limitations.
 
 - **Single UI file**: `pkg/server/index.html` is the only HTML source — embedded via `//go:embed`
 - **Scroll preservation**: expanding rows and adding columns must not reset scroll position — this is a critical UX invariant

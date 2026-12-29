@@ -27,6 +27,7 @@ type Server struct {
 	storage       *storage.BadgerStorage
 	upgrader      websocket.Upgrader
 	clients       map[*websocket.Conn]*client
+	sseClients    map[*client]struct{}
 	mu            sync.RWMutex
 	defaultFilter query.Filter // Default filter applied to all queries (e.g., for fresh mode)
 	httpServer    *http.Server
@@ -37,6 +38,7 @@ type Server struct {
 
 type client struct {
 	conn         *websocket.Conn
+	cancel       context.CancelFunc // SSE only; cancels blocked or slow subscribers.
 	query        string
 	filter       query.Filter
 	timeRange    *storage.TimeRange
@@ -51,8 +53,9 @@ type client struct {
 // NewServer creates a new HTTP server
 func NewServer(storage *storage.BadgerStorage, startTime *time.Time) *Server {
 	s := &Server{
-		storage: storage,
-		clients: make(map[*websocket.Conn]*client),
+		storage:    storage,
+		clients:    make(map[*websocket.Conn]*client),
+		sseClients: make(map[*client]struct{}),
 	}
 
 	// If startTime is provided, create a default filter for fresh mode
@@ -100,6 +103,7 @@ func (s *Server) Listen(port int) (net.Listener, error) {
 	mux.HandleFunc("/query", s.handleQuery)
 	mux.HandleFunc("/fields", s.handleFields)
 	mux.HandleFunc("/logs", s.handleWebSocket)
+	mux.HandleFunc("/logs/sse", s.handleSSE)
 
 	mux.HandleFunc("GET /sources", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -127,6 +131,9 @@ func (s *Server) Shutdown(ctx context.Context) {
 	s.stopping = true
 	for conn := range s.clients {
 		conn.Close()
+	}
+	for c := range s.sseClients {
+		c.abort()
 	}
 	s.mu.Unlock()
 	if s.httpServer != nil {
@@ -337,6 +344,48 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 }
 
+// compileSubscription shares parsing, default filter and time-range semantics between transports.
+func (s *Server) compileSubscription(queryStr, start, end string) (query.Filter, *storage.TimeRange, error) {
+	if queryStr == "" {
+		queryStr = "*"
+	}
+	q, err := query.Parse(queryStr)
+	if err != nil {
+		return nil, nil, err
+	}
+	var filter query.Filter = q
+	if s.defaultFilter != nil {
+		filter = &query.AndFilter{Left: s.defaultFilter, Right: q}
+	}
+	var tr *storage.TimeRange
+	var rangeStart, rangeEnd time.Time
+	if start != "" {
+		if t, err := time.Parse(time.RFC3339, start); err == nil {
+			rangeStart = t
+		}
+	}
+	if end != "" {
+		if t, err := time.Parse(time.RFC3339, end); err == nil {
+			rangeEnd = t
+		}
+	}
+	if !rangeStart.IsZero() || !rangeEnd.IsZero() {
+		tr = &storage.TimeRange{Start: rangeStart, End: rangeEnd}
+		filter = &query.AndFilter{
+			Left:  filter,
+			Right: &query.TimestampRangeFilter{Start: rangeStart, End: rangeEnd},
+		}
+	}
+	return filter, tr, nil
+}
+
+func logPayload(msg any) any {
+	if entry, ok := msg.(*storage.LogEntry); ok {
+		return map[string]interface{}{"type": "log", "entry": entry}
+	}
+	return msg
+}
+
 // readPump reads messages from the WebSocket
 func (s *Server) readPump(c *client) {
 	defer func() {
@@ -360,48 +409,10 @@ func (s *Server) readPump(c *client) {
 		}
 
 		if msg.Action == "subscribe" {
-			queryStr := msg.Query
-			if queryStr == "" {
-				queryStr = "*"
-			}
-
-			c.query = queryStr
-
-			// Parse query
-			q, err := query.Parse(queryStr)
+			filter, tr, err := s.compileSubscription(msg.Query, msg.Start, msg.End)
 			if err != nil {
 				log.Printf("Invalid query: %v", err)
 				continue
-			}
-
-			// Apply default filter (e.g., for fresh mode)
-			var filter query.Filter = q
-			if s.defaultFilter != nil {
-				filter = &query.AndFilter{
-					Left:  s.defaultFilter,
-					Right: q,
-				}
-			}
-
-			// Parse optional time range.
-			var tr *storage.TimeRange
-			var rangeStart, rangeEnd time.Time
-			if msg.Start != "" {
-				if t, err := time.Parse(time.RFC3339, msg.Start); err == nil {
-					rangeStart = t
-				}
-			}
-			if msg.End != "" {
-				if t, err := time.Parse(time.RFC3339, msg.End); err == nil {
-					rangeEnd = t
-				}
-			}
-			if !rangeStart.IsZero() || !rangeEnd.IsZero() {
-				tr = &storage.TimeRange{Start: rangeStart, End: rangeEnd}
-				filter = &query.AndFilter{
-					Left:  filter,
-					Right: &query.TimestampRangeFilter{Start: rangeStart, End: rangeEnd},
-				}
 			}
 
 			s.mu.Lock()
@@ -437,17 +448,7 @@ func (s *Server) writePump(c *client) {
 				return
 			}
 
-			// Wrap raw log entries; pre-built maps pass through unchanged.
-			var payload interface{}
-			if entry, ok := msg.(*storage.LogEntry); ok {
-				payload = map[string]interface{}{
-					"type":  "log",
-					"entry": entry,
-				}
-			} else {
-				payload = msg
-			}
-
+			payload := logPayload(msg)
 			if err := c.conn.WriteJSON(payload); err != nil {
 				return
 			}
@@ -465,11 +466,11 @@ func (s *Server) writePump(c *client) {
 }
 
 // sendInitialResults sends initial query results through the write channel.
-func (s *Server) sendInitialResults(c *client, q query.Filter) {
+func (s *Server) sendInitialResults(c *client, q query.Filter) bool {
 	entries, total, err := s.storage.QueryWithTimeRange(q, c.timeRange, 100, 0)
 	if err != nil {
 		log.Printf("Query error: %v", err)
-		return
+		return false
 	}
 
 	msg := map[string]interface{}{
@@ -487,6 +488,7 @@ func (s *Server) sendInitialResults(c *client, q query.Filter) {
 		c.enqueue(e)
 	}
 	c.pending = nil
+	return true
 }
 
 // A slow subscriber reconnects and gets a fresh query rather than holding
@@ -496,9 +498,17 @@ func (c *client) enqueue(msg any) {
 	case <-c.done:
 	case c.send <- msg:
 	default:
-		if c.conn != nil {
-			c.conn.Close()
-		}
+		c.abort()
+	}
+}
+
+func (c *client) abort() {
+	if c.conn != nil {
+		// Close unblocks the WS reader and writer.
+		_ = c.conn.Close()
+	}
+	if c.cancel != nil {
+		c.cancel()
 	}
 }
 
@@ -508,17 +518,25 @@ func (s *Server) BroadcastLog(entry *storage.LogEntry) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, c := range s.clients {
-		if c.filter == nil || !c.filter.Match(entry) {
-			continue
+		s.broadcastTo(c, entry)
+	}
+	for c := range s.sseClients {
+		s.broadcastTo(c, entry)
+	}
+}
+
+// broadcastTo runs under the same server lock as initial result publication.
+func (s *Server) broadcastTo(c *client, entry *storage.LogEntry) {
+	if c.filter == nil || !c.filter.Match(entry) {
+		return
+	}
+	if c.initializing {
+		if len(c.pending) >= cap(c.send) {
+			c.abort()
+			return
 		}
-		if c.initializing {
-			if len(c.pending) >= cap(c.send) {
-				c.conn.Close()
-				continue
-			}
-			c.pending = append(c.pending, entry)
-		} else {
-			c.enqueue(entry)
-		}
+		c.pending = append(c.pending, entry)
+	} else {
+		c.enqueue(entry)
 	}
 }

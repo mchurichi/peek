@@ -80,7 +80,7 @@ kubectl logs my-pod -f | peek --port 8081
 kubectl logs my-pod -f | peek --all
 ```
 
-The browser auto-opens to `http://localhost:8080`. Logs stream to the UI in real time via WebSocket. 
+The browser auto-opens to `http://localhost:8080`. Logs stream to the UI in real time via WebSocket. In the unmerged SSE experiment branch (#99), append `?transport=sse` to the UI URL to compare server-sent updates without changing the default. This is a trial, not a supported release feature.
 
 **Fresh Mode (default)**: By default, the UI only shows logs from the current piping session. Historic logs in the database are filtered out. This is ideal for live debugging.
 
