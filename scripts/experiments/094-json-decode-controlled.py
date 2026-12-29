@@ -59,6 +59,24 @@ def process_metrics(pid):
     rss = int(next(line.split()[1] for line in status.splitlines() if line.startswith('VmHWM:')))
     return cpu, rss
 
+def follower_complete(snapshot, file, expected_bytes):
+    """Use immutable /sources snapshot published after the synced checkpoint.
+    Require the actual generation, committed byte offset and observed size,
+    not the zero-lag empty initial snapshot or an ingest-count DB scan.
+    """
+    sources = snapshot.get('sources', [])
+    if len(sources) != 1:
+        return False
+    source = sources[0]
+    if source.get('path') != str(file.resolve()) or source.get('state') != 'following' or source.get('lag') != 0:
+        return False
+    generations = source.get('generations', [])
+    return (len(generations) == 1
+            and generations[0].get('state') == 'active'
+            and generations[0].get('offset') == expected_bytes
+            and generations[0].get('size') == expected_bytes)
+
+
 def verify(port, rows, follow=False):
     start = time.perf_counter()
     q = request(port, '/query', {'query':'*', 'limit':len(rows)+1})
@@ -103,7 +121,8 @@ def run(binary, rows, mode, root):
         def launch():
             with logpath.open('wb') as log, file.open('rb') as inp:
                 return subprocess.Popen(args,stdin=subprocess.DEVNULL if mode=='follow' else inp,stdout=log,stderr=log,env=dict(os.environ,GOMAXPROCS='2'))
-        def await_complete(p, expected_rows):
+        def await_complete(p):
+            expected_bytes = file.stat().st_size
             deadline = time.perf_counter()+100
             while time.perf_counter()<deadline:
                 if p.poll() is not None:
@@ -116,12 +135,9 @@ def run(binary, rows, mode, root):
                         return
                 else:
                     try:
-                        sources = request(port,'/sources')['sources']
-                        if sources and all(s.get('state')=='following' and s.get('lag')==0 for s in sources):
-                            # The initial empty snapshot can have zero lag too.
-                            # Only accept it once a checkpoint exists and count is correct.
-                            if request(port,'/health')['logs_stored']==expected_rows:
-                                return
+                        snapshot = request(port, '/sources')
+                        if follower_complete(snapshot, file, expected_bytes):
+                            return
                     except (OSError, ValueError):
                         pass
                 time.sleep(.01)
@@ -134,7 +150,7 @@ def run(binary, rows, mode, root):
         start=time.perf_counter()
         p=launch()
         try:
-            await_complete(p,len(rows))
+            await_complete(p)
             elapsed=time.perf_counter()-start
             cpu,rss=process_metrics(p.pid)
             latency, ids=verify(port,rows,mode=='follow')
@@ -143,7 +159,7 @@ def run(binary, rows, mode, root):
                 extra=json.dumps({'timestamp':'2025-01-01T03:00:00Z','message':'recovered offline append','request_id':'restart','nested':{'ok':True}},separators=(',',':'))
                 with file.open('a',encoding='utf-8') as f: f.write(extra+'\n')
                 p=launch()
-                await_complete(p,len(rows)+1)
+                await_complete(p)
                 _, new_ids=verify(port,rows+[extra],True)
                 if not ids < new_ids:
                     raise AssertionError('existing IDs did not survive restart')
