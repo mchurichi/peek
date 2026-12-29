@@ -24,7 +24,7 @@ var vanJS []byte
 
 // Server represents the HTTP server
 type Server struct {
-	storage       *storage.BadgerStorage
+	storage       storage.Engine
 	upgrader      websocket.Upgrader
 	clients       map[*websocket.Conn]*client
 	mu            sync.RWMutex
@@ -49,7 +49,7 @@ type client struct {
 }
 
 // NewServer creates a new HTTP server
-func NewServer(storage *storage.BadgerStorage, startTime *time.Time) *Server {
+func NewServer(storage storage.Engine, startTime *time.Time) *Server {
 	s := &Server{
 		storage: storage,
 		clients: make(map[*websocket.Conn]*client),

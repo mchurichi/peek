@@ -185,6 +185,16 @@ The parser comparison harness uses the same 512-record component corpus and the 
 
 For comparisons use a quiet Linux amd64 host (suggested reference: four cores, 8 GiB RAM, local SSD). Record revision, Go version, CPU, GOMAXPROCS, resource limits, filesystem and cache conditions. Keep them fixed across repeated runs. Treat short smoke timings as execution checks only.
 
+### Durable CLI storage comparison
+
+On Linux, build matching stripped CLI binaries with the same Go toolchain and `CGO_ENABLED=0 go build -trimpath -ldflags="-s -w"`. The segmented-storage development build uses `-tags peeksegments`, supports only an isolated new data directory, and must never be pointed at an existing Badger database.
+
+```sh
+python3 scripts/experiments/segments.py /path/to/baseline/peek --variant /path/to/candidate/peek --aa 1 --ab 3 --root /path/to/device-backed-scratch
+```
+
+The harness uses deterministic synthetic JSON, logfmt and text fixtures, fresh directories per arm, identical synchronous writes, two Go CPUs and disabled automatic retention. It measures process CPU, ingestion time, Linux peak RSS, live notification latency, allocated and logical disk bytes, exact and bounded time-range queries, and restart latency. Every sample checks entries, field values, ordering, IDs and checkpoints; file-mode samples additionally verify live appends, process kill and offline rotation. The structured-file workload verifies explicitly deleted records and survivors. Seven query samples are reported individually, with the nearest-rank 95th percentile (the maximum of seven). Compare same-run A/B pairs and check A/A spread; do not interpret these process metrics as capacity guarantees or automatic-retention benchmarks.
+
 ### Browser log rendering and benchmarks
 
 The initial HTTP query and WebSocket snapshot in the browser are capped at 100 records. Subsequent live events accumulate in the displayed list. The UI reconciles stable row nodes by entry identity, creates detail fields on expansion and releases them on collapse, and updates only affected pinned columns. Main rows remain attached so document search, keyboard focus and selection work for surviving records. Main-row DOM size grows with the displayed record count. The browser benchmark sends actual stdin events after the client subscribes to exercise long sessions without altering query limits.

@@ -268,7 +268,7 @@ func runDbStats(args []string) error {
 		RetentionDays: cfg.Storage.RetentionDays,
 	}
 
-	db, err := storage.NewBadgerStorage(storageCfg)
+	db, err := storage.Open(storageCfg)
 	if err != nil {
 		return fmt.Errorf("failed to initialize storage: %w", err)
 	}
@@ -334,7 +334,7 @@ func runDbClean(args []string) error {
 		RetentionDays: cfg.Storage.RetentionDays,
 	}
 
-	db, err := storage.NewBadgerStorage(storageCfg)
+	db, err := storage.Open(storageCfg)
 	if err != nil {
 		return fmt.Errorf("failed to initialize storage: %w", err)
 	}
@@ -486,7 +486,7 @@ func resetSource(args []string) error {
 	if err != nil {
 		return err
 	}
-	db, err := storage.NewBadgerStorage(storage.Config{DBPath: expandPath(cfg.Storage.DBPath)})
+	db, err := storage.Open(storage.Config{DBPath: expandPath(cfg.Storage.DBPath)})
 	if err != nil {
 		return err
 	}
@@ -510,7 +510,7 @@ func run(cfg *config.Config, stdin, showAll bool) (result error) {
 	defer signal.Stop(shutdownSignals)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	db, err := storage.NewBadgerStorage(storage.Config{
+	db, err := storage.Open(storage.Config{
 		DBPath: expandPath(cfg.Storage.DBPath), RetentionSize: cfg.GetRetentionSizeBytes(), RetentionDays: cfg.Storage.RetentionDays,
 	})
 	if err != nil {
