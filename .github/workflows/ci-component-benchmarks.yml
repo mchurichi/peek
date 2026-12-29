@@ -28,6 +28,11 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Test benchmark summary
+        run: |
+          python3 -I -B -m unittest discover -s .github/scripts -p 'test_component_benchmark_summary.py'
+          python3 -I -B -m unittest discover -s scripts/experiments -p 'test_094_controlled.py'
+
       - name: Measure components
         timeout-minutes: 5
         run: |
@@ -59,33 +64,10 @@ jobs:
       - name: Summarize medians
         if: always()
         run: |
-          cd "$RUNNER_TEMP/component-results"
-          python3 -I - <<'PY' | tee summary.md >> "$GITHUB_STEP_SUMMARY"
-          import os
-          from pathlib import Path
-          from statistics import median
-
-          print(f"### Component benchmarks · `{os.environ['REVISION']}`")
-          print("Hosted Linux runner. Informational medians of three runs. See metadata before comparing.\n")
-          samples = {}
-          raw = Path("bench.txt")
-          if raw.exists():
-              for line in raw.read_text().splitlines():
-                  fields = line.split()
-                  if line.startswith("Benchmark") and fields[3::2] == ["ns/op", "B/op", "allocs/op"]:
-                      name = fields[0].removeprefix("Benchmark").rsplit("-", 1)[0]
-                      samples.setdefault(name, []).append(tuple(map(float, fields[2::2])))
-
-          print("| Component | ns/op | B/op | allocs/op |")
-          print("|---|---:|---:|---:|")
-          for name, rows in samples.items():
-              if len(rows) == 3:
-                  ns, size, allocs = map(median, zip(*rows))
-                  print(f"| {name} | {ns:,} | {size:,.0f} | {allocs:,.0f} |")
-          if len(samples) < 12 or any(len(rows) != 3 for rows in samples.values()):
-              print("\n**Incomplete measurements.** Check the execution log and available output.")
-              raise SystemExit(1)
-          PY
+          results="$RUNNER_TEMP/component-results"
+          mkdir -p "$results"
+          python3 -I .github/scripts/component_benchmark_summary.py "$results/bench.txt" \
+            --revision "$REVISION" --repeats 3 | tee "$results/summary.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Save benchmark output
         if: always()
