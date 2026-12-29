@@ -190,15 +190,21 @@ class WS:
         mask=b'ABCD'
         self.s.sendall(bytes((0x81,0x80|len(buf)))+mask+bytes(b^mask[i%4] for i,b in enumerate(buf)))
     def read(self):
-        head=self.f.read(2);assert len(head)==2
-        op=head[0]&15;size=head[1]&127
-        if size==126:size=struct.unpack('!H',self.f.read(2))[0]
-        elif size==127:size=struct.unpack('!Q',self.f.read(8))[0]
-        body=self.f.read(size);assert len(body)==size
-        if op==9:return self.read()
-        if op==8:raise RuntimeError('websocket disconnected')
-        assert op==1,(op,size)
-        return json.loads(body)
+        parts=[]
+        while True:
+            head=self.f.read(2);assert len(head)==2
+            final=bool(head[0]&128);op=head[0]&15;size=head[1]&127
+            if size==126:size=struct.unpack('!H',self.f.read(2))[0]
+            elif size==127:size=struct.unpack('!Q',self.f.read(8))[0]
+            body=self.f.read(size);assert len(body)==size
+            if op==9:
+                mask=b'ABCD';assert size<126
+                self.s.sendall(bytes((0x8a,0x80|size))+mask+bytes(v^mask[i%4] for i,v in enumerate(body)))
+                continue
+            if op==8:raise RuntimeError('websocket disconnected')
+            assert op==(0 if parts else 1),(op,size)
+            parts.append(body)
+            if final:return json.loads(b''.join(parts))
     def close(self):
         self.f.close();self.s.close()
 
