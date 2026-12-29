@@ -68,6 +68,8 @@ pkg/parser/detector.go     Auto-detection of log formats (JSON, logfmt)
 pkg/parser/parser.go       JSON and logfmt parsers
 pkg/storage/types.go       LogEntry struct, FieldInfo struct, Filter interface, Stats
 pkg/storage/badger.go      BadgerDB: Store, Query, Scan, GetFields, retention
+pkg/storage/format.go      Badger format-generation guard (legacy JSON / compact binary)
+pkg/storage/convert.go     Offline verified conversion to new path
 pkg/query/lucene.go        Lucene query parser (AND/OR/NOT, field:value, wildcards, ranges)
 pkg/server/server.go       HTTP server, /query, /fields, WebSocket /logs, broadcast
 pkg/server/index.html      Web UI (embedded via //go:embed)
@@ -91,6 +93,7 @@ e2e/lucene-query.spec.mjs  Lucene query features: existence (field:*), regex, FT
 e2e/screenshot.mjs         Screenshot generator with realistic data
 e2e/loggen.mjs             Manual test-data log generator (json/logfmt/mixed)
 .github/workflows/ci-component-benchmarks.yml   Independent Linux PR and main measurements (see docs/README.md#benchmark-artifacts)
+.github/scripts/component_benchmark_summary.py Validate and report benchmark metrics
 .github/workflows/ci-build-test.yml   CI pipeline (Linux race/E2E and Windows/Intel macOS native build, vet, tests)
 .github/actions/compute-release-context/action.yml Composite action that computes release-label policy and SemVer context
 .github/workflows/release-validate-labels-and-suggest-bump.yml Read-only PR release-label check and suggestion summary
@@ -179,6 +182,7 @@ BadgerDB keys: `log:{timestamp_nano}:{id}` — enables time-range key seeking.
 - **No `<table>` elements**: the log table is CSS Grid
 - **No VanJS state mutation**: always replace (`logs.val = [...logs.val, entry]`)
 - **Filter interface**: new query features must implement `Match(*LogEntry) bool`
+- **Database format guard**: use Badger external magic 1 for binary values, 0 for legacy JSON. Never write binary into a legacy store or edit manifest bytes. Convert offline to a distinct verified destination, preserve all checkpoints and source bytes, and require explicit path selection.
 - **BadgerDB key format**: maintain `log:{timestamp_nano}:{id}` — time-range optimizations depend on it
 - **File recovery**: commit file records and byte progress in one synced Badger transaction. Publish only after commit. Preserve checkpoints during log retention and cleaning. See `docs/README.md` for the generation and gap contract.
 - **New UI features need E2E tests** following the existing Playwright pattern

@@ -1,7 +1,6 @@
 //go:build ignore
 
 // Read-only live value accounting after a graceful Peek shutdown.
-//
 package main
 
 import (
@@ -9,11 +8,15 @@ import (
 	"github.com/dgraph-io/badger/v4"
 	"log"
 	"os"
+	"strings"
 )
 
 func main() {
 	opts := badger.DefaultOptions(os.Args[1]).WithLogger(nil).WithReadOnly(true)
-	db, err := badger.Open(opts)
+	db, err := badger.Open(opts.WithExternalMagic(1))
+	if err != nil && strings.Contains(err.Error(), "expected: 1, version present in manifest: 0") {
+		db, err = badger.Open(opts)
+	}
 	if err != nil {
 		log.Fatal(err)
 	}

@@ -157,6 +157,40 @@ Peek tracks up to 32 primary paths and 64 retained file handles. Unavailable inp
 
 Retention and `peek db clean` remove logs and **preserve file positions**. Old event timestamps can cause imported records to expire under the normal retention policy. Changing the database starts an independent collection history.
 
+### Database format and upgrades
+
+New databases use compact binary log storage. Existing JSON databases remain
+readable and writable in their original format after upgrading. Use
+`peek db stats` to check the format. Public JSON output is unchanged.
+
+To switch an existing database, **stop Peek first**, make sure you have spare
+disk space for a second complete database, then create a verified copy:
+
+```bash
+peek db convert --db-path ~/.peek/db --output ~/.peek/db-binary
+peek --db-path ~/.peek/db-binary
+```
+
+Update `storage.db_path` in your config if you want to use the new copy
+permanently. The conversion preserves records and file-follow checkpoints, does
+not apply retention or modify the original, and refuses existing output paths.
+Do not use both copies to ingest the same sources. Retention applies normally
+when subsequently opening the chosen database.
+
+**Downgrade:** older Peek versions reject compact databases. Before returning
+to one, stop the current Peek and use it to copy all current records and
+checkpoints back to JSON in a new directory:
+
+```bash
+peek db convert --db-path ~/.peek/db-binary --output ~/.peek/db-rollback --format json
+# Run the old binary using ~/.peek/db-rollback (or change its storage.db_path).
+```
+
+Keep the original copy until you have verified your new history and resumed
+collection. The original is only a snapshot at conversion time; switching
+back to it after collecting new records would lose sight of that newer history.
+
+
 To re-import one current file, stop Peek and run:
 
 ```bash

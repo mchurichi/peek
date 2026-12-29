@@ -38,9 +38,8 @@ func (p *JSONParser) Parse(line string) (*storage.LogEntry, error) {
 	}
 
 	entry := &storage.LogEntry{
-		ID:     generateID(),
-		Fields: make(map[string]interface{}),
-		Raw:    line,
+		ID:  generateID(),
+		Raw: line,
 	}
 
 	// Extract timestamp
@@ -79,10 +78,13 @@ func (p *JSONParser) Parse(line string) (*storage.LogEntry, error) {
 		delete(obj, "msg")
 	}
 
-	// Remaining fields go to Fields
-	for k, v := range obj {
-		entry.Fields[k] = v
+	// The decoded object is private to this entry and already excludes
+	// recognised metadata. Retain it without allocating and copying a
+	// second map. Preserve an empty object (rather than null) for Fields.
+	if obj == nil {
+		obj = make(map[string]interface{})
 	}
+	entry.Fields = obj
 
 	return entry, nil
 }

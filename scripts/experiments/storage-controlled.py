@@ -92,7 +92,7 @@ def verify(port, rows, follow=False):
 def p95(v):
     return sorted(v)[max(0,math.ceil(len(v)*.95)-1)] if v else None
 
-def run(binary, rows, mode, root, inspect=None):
+def run(binary, rows, mode, root, inspect=None, live_query=True):
     with tempfile.TemporaryDirectory(prefix='peek-storage-exp-',dir=root) as temp:
         d=pathlib.Path(temp); file=d/'input.log'
         payload=('\n'.join(rows)+'\n').encode()
@@ -141,7 +141,8 @@ def run(binary, rows, mode, root, inspect=None):
                 done.wait(max(0,.2-(time.perf_counter()-start)))
         start=time.perf_counter()
         p=launch(mode=='stdin')
-        th=threading.Thread(target=reader,daemon=True); th.start()
+        th=threading.Thread(target=reader,daemon=True) if live_query else None
+        if th: th.start()
         visibility=[]
         try:
             if mode=='burst':
@@ -160,8 +161,9 @@ def run(binary, rows, mode, root, inspect=None):
                 await_offset(p,len(payload),mode=='stdin')
             elapsed=time.perf_counter()-measured_start
             cpu,rss=process_metrics(p.pid)
-            done.set(); th.join(timeout=20)
-            if errors or th.is_alive(): raise RuntimeError(errors)
+            done.set()
+            if th: th.join(timeout=20)
+            if errors or (th and th.is_alive()): raise RuntimeError(errors)
             # Full count and exact offsets checked only outside timed interval.
             _,ids=verify(port,rows,mode!='stdin')
             qlat=[]
@@ -191,7 +193,7 @@ def run(binary, rows, mode, root, inspect=None):
         finally:
             done.set()
             if p.poll() is None: p.kill();p.wait()
-            th.join(timeout=20)
+            if th: th.join(timeout=20)
 
 def main():
     ap=argparse.ArgumentParser()
@@ -202,14 +204,15 @@ def main():
     ap.add_argument('--aa-pairs',type=int,default=3);ap.add_argument('--ab-pairs',type=int,default=5)
     ap.add_argument('--db-root',type=pathlib.Path,required=True)
     ap.add_argument('--inspect',type=pathlib.Path)
+    ap.add_argument('--no-live-query',action='store_true',help='Measure ingestion without concurrent /query requests; still verify all records and post-ingestion query latency')
     a=ap.parse_args();b,v=a.baseline.resolve(),a.variant.resolve()
     metrics=['elapsed_s','cpu_s','rss_kib','logs_s','query_p95_s','concurrent_p95_s','visibility_p95_s','disk_bytes','apparent_bytes']+(['live_value_bytes','live_key_bytes'] if a.inspect else [])
     for mode in a.modes:
         n={'follow':a.follow_records,'burst':a.burst_records,'stdin':a.stdin_records}[mode]
         rows=fixture(n,'mixed',seed=102)
-        print(json.dumps(dict(mode=mode,fixture_sha256=hashlib.sha256(('\n'.join(rows)+'\n').encode()).hexdigest(),records=n,binary_bytes=[b.stat().st_size,v.stat().st_size])),flush=True)
+        print(json.dumps(dict(mode=mode,fixture_sha256=hashlib.sha256(('\n'.join(rows)+'\n').encode()).hexdigest(),records=n,live_query=not a.no_live_query,binary_bytes=[b.stat().st_size,v.stat().st_size])),flush=True)
         for bin,label in [(b,'A'),(v,'B')]:
-            print(json.dumps(dict(run(bin,rows,mode,a.db_root,a.inspect),mode=mode,warmup=label)),flush=True)
+            print(json.dumps(dict(run(bin,rows,mode,a.db_root,a.inspect,not a.no_live_query),mode=mode,warmup=label)),flush=True)
         groups={'AA':[],'AB':[]}
         for i in range(max(a.aa_pairs,a.ab_pairs)):
             for group,count,other in [('AA',a.aa_pairs,b),('AB',a.ab_pairs,v)]:
@@ -218,7 +221,7 @@ def main():
                 if (i+(group=='AB'))%2: order.reverse()
                 pair={}
                 for label,bin in order:
-                    pair[label]=run(bin,rows,mode,a.db_root,a.inspect)
+                    pair[label]=run(bin,rows,mode,a.db_root,a.inspect,not a.no_live_query)
                     print(json.dumps(dict(pair[label],mode=mode,group=group,pair=i+1,arm=label)),flush=True)
                 groups[group].append(pair)
         summary={}

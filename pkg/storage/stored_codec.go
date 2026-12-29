@@ -10,7 +10,8 @@ import (
 
 // Private record value format, distinct from LogEntry's public JSON.
 // A NUL cannot start a valid JSON record. The version marker enables mixed
-// old/new values, but older Peek binaries cannot read the binary records.
+// old/new values inside a protected compact store. The Badger generation
+// guard in format.go prevents older versions opening new binary stores.
 var storedMagic = []byte{0, 'P', 'K', 1}
 var errInvalidStored = errors.New("invalid binary log record")
 
