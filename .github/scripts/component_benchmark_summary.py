@@ -13,6 +13,7 @@ EXPECTED_CASES = (
     "Parse/DetectText", "Codec/Encode", "Codec/Decode", "Query/Parse",
     "Query/Match", "Storage/Store", "Storage/CommitSource16", "Storage/Query",
     "ParserTrials/JSON90", "ParserTrials/Mixed", "ParserTrials/Text70",
+    "AdaptiveFollow/Backlog", "AdaptiveFollow/SmallAppend", "AdaptiveFollow/ViewerPresent",
 )
 CORE_UNITS = ("ns/op", "B/op", "allocs/op")
 NAME = re.compile(r"Benchmark(.+?)(?:-[0-9]+)?\Z")
@@ -47,8 +48,10 @@ def parse_samples(lines, repeats, expected=EXPECTED_CASES):
                 raise ValueError(f"invalid metric {value!r} at line {line_number}")
             row[unit] = numeric
         required = set(CORE_UNITS)
-        if name.startswith("ParserTrials/"):
+        if name.startswith(("ParserTrials/", "AdaptiveFollow/")):
             required.add("MB/s")
+        if name.startswith("AdaptiveFollow/"):
+            required.update(("commits/op", "logs/s"))
         if not required <= row.keys():
             raise ValueError(f"{name} missing units {sorted(required - row.keys())}")
         if samples[name] and row.keys() != samples[name][0].keys():

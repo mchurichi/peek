@@ -389,3 +389,186 @@ func TestSendInitialResultsHonorsDoneChannel(t *testing.T) {
 	close(c.done)
 	s.sendInitialResults(c, &storage.AllFilter{})
 }
+
+// The enlarged follower round must not overlap client registration. A viewer
+// arriving during the round sees a normal stored snapshot after release; a
+// present viewer prevents another reservation, and disconnect restores it.
+func TestCatchUpActiveQueryGuard(t *testing.T) {
+	s := NewServer(newTestStorage(t), nil)
+	s.activeQueries.Add(1)
+	if allowed := s.TryBeginCatchUp(); allowed != nil {
+		allowed()
+		t.Fatal("active REST query allowed enlarged round")
+	}
+	s.activeQueries.Add(-1)
+	release := s.TryBeginCatchUp()
+	if release == nil {
+		t.Fatal("finished query did not restore catch-up eligibility")
+	}
+	release()
+}
+
+func TestCatchUpRegistrationGuard(t *testing.T) {
+	db := newTestStorage(t)
+	s := NewServer(db, nil)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/logs", s.handleWebSocket)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	release := s.TryBeginCatchUp()
+	if release == nil {
+		t.Fatal("empty server did not reserve catch-up")
+	}
+	held := true
+	defer func() {
+		if held {
+			release()
+		}
+	}()
+	type dialResult struct {
+		conn *websocket.Conn
+		err  error
+	}
+	results := make(chan dialResult, 1)
+	go func() {
+		conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(ts.URL, "http")+"/logs", nil)
+		results <- dialResult{conn, err}
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for s.waitingRegistrations.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if s.waitingRegistrations.Load() == 0 {
+		t.Fatal("registration never arrived")
+	}
+	select {
+	case result := <-results:
+		if result.conn != nil {
+			result.conn.Close()
+		}
+		t.Fatalf("viewer registered within reservation: %v", result.err)
+	default:
+	}
+	if second := s.TryBeginCatchUp(); second != nil {
+		second()
+		t.Fatal("overlapping reservation")
+	}
+	stored := &storage.LogEntry{ID: "during", Timestamp: time.Now().UTC(), Message: "durable during catch-up", Raw: "durable during catch-up"}
+	if err := db.Store(stored); err != nil {
+		t.Fatal(err)
+	}
+	// Broadcast uses mu, not registrationGate, and must not deadlock.
+	s.BroadcastLog(stored)
+	release()
+	held = false
+	var dial dialResult
+	select {
+	case dial = <-results:
+	case <-time.After(3 * time.Second):
+		t.Fatal("viewer registration stalled after release")
+	}
+	if dial.err != nil {
+		t.Fatal(dial.err)
+	}
+	defer dial.conn.Close()
+	if err := dial.conn.WriteJSON(map[string]string{"action": "subscribe", "query": "*"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dial.conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var snapshot struct {
+		Type string              `json:"type"`
+		Logs []*storage.LogEntry `json:"logs"`
+	}
+	if err := dial.conn.ReadJSON(&snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.Type != "results" || len(snapshot.Logs) != 1 || snapshot.Logs[0].ID != "during" {
+		t.Fatalf("wrong post-commit snapshot %#v", snapshot)
+	}
+	if blocked := s.TryBeginCatchUp(); blocked != nil {
+		blocked()
+		t.Fatal("registered viewer did not block catch-up")
+	}
+	if err := dial.conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if allowed := s.TryBeginCatchUp(); allowed != nil {
+			allowed()
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("disconnect did not restore catch-up eligibility")
+}
+
+type initialQueryPause struct{ started, resume chan struct{} }
+
+func (p initialQueryPause) Match(entry *storage.LogEntry) bool {
+	if entry.ID == "seed" {
+		close(p.started)
+		<-p.resume
+	}
+	return true
+}
+
+func TestCatchUpGuardWhileInitialSnapshotScans(t *testing.T) {
+	db := newTestStorage(t)
+	s := NewServer(db, nil)
+	now := time.Now().UTC()
+	seed := &storage.LogEntry{ID: "seed", Timestamp: now}
+	committed := &storage.LogEntry{ID: "already-committed", Timestamp: now.Add(time.Second)}
+	for _, entry := range []*storage.LogEntry{seed, committed} {
+		if err := db.Store(entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	filter := initialQueryPause{make(chan struct{}), make(chan struct{})}
+	c := &client{filter: filter, initializing: true, send: make(chan interface{}, 100), done: make(chan struct{})}
+	s.clients[nil] = c
+	finished := make(chan struct{})
+	go func() { s.sendInitialResults(c, filter); close(finished) }()
+	resumed := false
+	defer func() {
+		if !resumed {
+			close(filter.resume)
+			<-finished
+		}
+	}()
+	select {
+	case <-filter.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("initial query did not enter its scan")
+	}
+	if allowed := s.TryBeginCatchUp(); allowed != nil {
+		allowed()
+		t.Fatal("initializing registered viewer allowed catch-up")
+	}
+	// This row already committed before the snapshot started. The normal
+	// pending-publication path must remain available while its query scans.
+	s.BroadcastLog(committed)
+	s.mu.RLock()
+	pending := len(c.pending)
+	s.mu.RUnlock()
+	if pending != 1 {
+		t.Fatalf("pending=%d", pending)
+	}
+	close(filter.resume)
+	resumed = true
+	select {
+	case <-finished:
+	case <-time.After(3 * time.Second):
+		t.Fatal("initial query did not finish")
+	}
+	msg := <-c.send
+	result, ok := msg.(map[string]interface{})
+	if !ok || result["type"] != "results" || result["total"] != 2 {
+		t.Fatalf("snapshot %#v", msg)
+	}
+	if entry, ok := (<-c.send).(*storage.LogEntry); !ok || entry.ID != committed.ID {
+		t.Fatal("pending publication not delivered after snapshot")
+	}
+}

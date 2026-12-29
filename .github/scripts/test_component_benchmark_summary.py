@@ -21,11 +21,13 @@ class BenchmarkSummaryTests(unittest.TestCase):
         self.assertIn("| Other | 30 | 15 | 3 | — | — |", summary)
 
     def test_real_expected_case_set(self):
-        rows = [row(case, "20 ns/op 10 B/op 2 allocs/op 15 MB/s")
+        rows = [row(case, "20 ns/op 10 B/op 2 allocs/op 15 MB/s 4 commits/op 1000 logs/s")
+                if case.startswith("AdaptiveFollow/") else
+                row(case, "20 ns/op 10 B/op 2 allocs/op 15 MB/s")
                 if case.startswith("ParserTrials/") else row(case)
                 for case in EXPECTED_CASES]
         samples = parse_samples(rows * 3, 3)
-        self.assertEqual(len(samples), 15)
+        self.assertEqual(len(samples), 18)
         self.assertIn("ParserTrials/JSON90", render(samples, "abc", 3))
 
     def test_missing_case(self):
@@ -46,6 +48,8 @@ class BenchmarkSummaryTests(unittest.TestCase):
             parse_samples([row("Sample", "20 ns/op 5 B/op")], 1, ("Sample",))
         with self.assertRaisesRegex(ValueError, "MB/s"):
             parse_samples([row("ParserTrials/JSON90")], 1, ("ParserTrials/JSON90",))
+        with self.assertRaisesRegex(ValueError, "commits/op"):
+            parse_samples([row("AdaptiveFollow/Backlog", "20 ns/op 10 B/op 2 allocs/op 15 MB/s")], 1, ("AdaptiveFollow/Backlog",))
 
     def test_inconsistent_units(self):
         with self.assertRaisesRegex(ValueError, "inconsistent metric units"):

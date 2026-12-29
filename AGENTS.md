@@ -41,7 +41,7 @@ mise exec -- npx playwright test e2e/ui-prefs.spec.mjs
 mise exec -- npx playwright test e2e/lucene-query.spec.mjs
 
 # Component benchmark smoke (see docs/README.md for fixture checks)
-mise exec -- go test -run '^$' -bench . -benchmem -benchtime=10x ./internal/benchmark
+mise exec -- go test -p 1 -run '^$' -bench . -benchmem -benchtime=10x ./internal/benchmark ./internal/follow
 
 # Manual test log generation
 mise exec -- node e2e/loggen.mjs --count 200
@@ -60,7 +60,7 @@ Use `mise exec -- gofmt` on changed Go files and `mise exec -- go vet ./...` for
 ```
 cmd/peek/main.go          CLI entry point, flag parsing, collect/standalone routing
 internal/benchmark/        Test-only deterministic fixtures, oracle and Go component benchmarks
-internal/follow/           File reconciliation, framing, recovery and diagnostics
+internal/follow/           File reconciliation, framing, recovery, diagnostics and adaptive follower benchmarks
 internal/ingest/           Shared parser, storage and post-commit publication
 pkg/storage/checkpoint.go  Compare-and-commit file snapshots and log batches
 internal/config/config.go  TOML config, defaults, size parsing
@@ -182,7 +182,7 @@ BadgerDB keys: `log:{timestamp_nano}:{id}` — enables time-range key seeking.
 - **No VanJS state mutation**: always replace (`logs.val = [...logs.val, entry]`)
 - **Filter interface**: new query features must implement `Match(*LogEntry) bool`
 - **BadgerDB key format**: maintain `log:{timestamp_nano}:{id}` — time-range optimizations depend on it
-- **File recovery**: commit file records and byte progress in one synced Badger transaction. Publish only after commit. Preserve checkpoints during log retention and cleaning. See `docs/README.md` for the generation and gap contract.
+- **File recovery**: commit file records and byte progress in one synced Badger transaction. Publish only after commit. Preserve checkpoints during log retention and cleaning. Enlarged catch-up rounds must reserve against live WebSocket registration and retain the normal batch cap with any existing or pending viewer. See `docs/README.md` for the generation and gap contract.
 - **New UI features need E2E tests** following the existing Playwright pattern
 - **Run Go and test commands via mise**: use `mise exec -- ...` for `go`, `node`, and `npm` commands documented here
 - **Documentation:** Keep README.md user-facing and docs/README.md focused on current architecture, behaviour, setup, development and testing. Do not include historical issue/PR numbers, experiment narratives or temporary benchmarking results. Document durable benchmark commands and reproducible procedures where relevant. Keep experiment evidence and implementation history in GitHub issues and PRs. Update the appropriate documentation when behaviour changes.
