@@ -135,7 +135,7 @@ BadgerDB keys: `log:{timestamp_nano}:{id}` — enables time-range key seeking.
 
 ### Repository
 - **Issue first**: Before beginning new Peek implementation, fixes, CI, or documentation work, find or create a GitHub issue with clear acceptance criteria. Link the PR to that issue (e.g. `Closes #81`); verify the criteria before merging.
-- **Native CI**: Linux runs the full race and browser suites. Windows and Intel macOS run build, vet and all Go unit tests in parallel, on PRs and main. Keep tests portable and bounded; do not suppress real test failures. ARM64 is still cross-built for releases.
+- **Native CI**: Linux runs the full race and browser suites. Windows and Intel macOS run build, vet and all Go unit tests in parallel, on PRs and main. Linux and Windows job timeouts are 12 minutes; Intel macOS is 20 minutes to accommodate cold hosted-runner setup, with native Go unit tests still bounded at three minutes. Do not suppress real test failures; inspect timed-out jobs and selectively retry transient runner failures. ARM64 is still cross-built for releases.
 - **Merge protection**: the active main ruleset requires a pull request, an up-to-date base, successful Linux and both native Go checks, and release-label validation from GitHub Actions. Do not merge while any required check is missing or failing. The ruleset prohibits branch deletion and non-fast-forward updates. See `docs/README.md#merge-protection` for the exact check contexts and settings.
 - Use Conventional Commits for all commit messages and PR titles across the entire repository (Go, UI, docs, CI, tooling): `feat:`, `fix:`, `docs:`, `chore:`, `refactor:`, `test:`, `perf:`, `ci:`, `build:`, `style:`, `revert:`; use `!` for breaking changes, e.g. `feat!:`
 

@@ -258,7 +258,7 @@ cat /tmp/peek-sample.log | go run ./cmd/peek --all --no-browser
 
 ## Continuous Integration
 
-Every PR and the main release workflow run the existing Linux build, vet, Go race tests, release-helper tests and Chromium E2E tests. A parallel native matrix runs build, vet and all Go tests on `windows-latest` and `macos-26-intel`. Intel tests Darwin filesystem and runtime behaviour; it does not replace ARM64 execution tests. Release builds still compile both architectures. Keep test timeouts bounded and fix portability failures rather than silently skipping them.
+Every PR and the main release workflow run the existing Linux build, vet, Go race tests, release-helper tests and Chromium E2E tests. A parallel native matrix runs build, vet and all Go tests on `windows-latest` and `macos-26-intel`. Intel tests Darwin filesystem and runtime behaviour; it does not replace ARM64 execution tests. Release builds still compile both architectures. The main push workflow display name is **CI** (the README badge tracks that workflow). Linux and Windows jobs have a 12-minute limit; Intel macOS has a 20-minute limit to allow for slow hosted-runner setup or cold dependency downloads. Native unit tests still have a three-minute Go timeout. This additional job headroom is not a remedy for a hung runner; inspect timeout failures and rerun only the failed job when appropriate. Keep test timeouts bounded and fix portability failures rather than silently skipping them.
 
 ### Merge protection
 

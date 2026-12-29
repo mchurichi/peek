@@ -67,9 +67,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-26-intel]
+        include:
+          - os: windows-latest
+            timeout: 12
+          # Allow more headroom for cold Go setup/downloads on Intel macOS.
+          - os: macos-26-intel
+            timeout: 20
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 12
+    timeout-minutes: ${{ matrix.timeout }}
     permissions:
       contents: read
     steps:

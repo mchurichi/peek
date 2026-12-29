@@ -1,4 +1,4 @@
-name: "Release: Build, Test, Then Tag Main Merge"
+name: CI
 
 on:
   push:
