@@ -175,7 +175,7 @@ For comparisons use a quiet Linux amd64 host (suggested reference: four cores, 8
 
 ### Browser log window experiment
 
-Issue #100 compares the existing full-DOM log list with viewport-windowed rendering after a live session exceeds 200 rows. The initial HTTP query and WebSocket snapshot remain capped at 100; the benchmark builds the larger client list by sending actual stdin events after the client subscribes. Expanded and focused rows, and rows spanned by an existing selection, remain mounted. The UI has no new dependencies. Browser Find and assistive technologies can inspect only mounted rows; application queries remain the way to search all stored logs.
+Issue #100 compares the existing full-DOM log list with viewport-windowed rendering after a live session exceeds 200 rows. The initial HTTP query and WebSocket snapshot remain capped at 100; the benchmark builds the larger client list by sending actual stdin events after the client subscribes. Expanded and focused rows, and rows spanned by an existing selection, remain mounted. Hidden fields of newly mounted windowed rows are materialized on expansion rather than during scrolling. The UI has no new dependencies. Browser Find and assistive technologies can inspect only mounted rows; application queries remain the way to search all stored logs.
 
 Build the two revisions separately with the same Go flags, install the existing Playwright test dependencies and Chromium, then run:
 

@@ -2724,8 +2724,10 @@
                 const container = logContainerEl
                 const currentScroll = container?.scrollTop || 0
                 if (windowed) {
-                    expanded.val = !expanded.val
-                    windowed.onExpand(expanded.val, currentScroll)
+                    const opening = !expanded.val
+                    if (opening && !detailRow.firstChild) van.add(detailRow, FieldsTable(entry))
+                    expanded.val = opening
+                    windowed.onExpand(opening, currentScroll)
                     return
                 }
                 const savedScroll = globalScrollPreserve || currentScroll
@@ -2761,11 +2763,13 @@
                 van.add(mainRow, div({class: "pinned-val", title: col, onclick: toggleExpand}, val))
             }
 
-            // Detail row (spans all columns)
+            // Detail row (spans all columns). Build detail fields on demand
+            // when virtual rows are opened; scrolling need not construct many
+            // hidden buttons and field grids only to evict them again.
             const detailRow = div(
-                {class: () => `detail-row${expanded.val ? " visible" : ""}`},
-                FieldsTable(entry)
+                {class: () => `detail-row${expanded.val ? " visible" : ""}`}
             )
+            if (!windowed || windowed.expanded) van.add(detailRow, FieldsTable(entry))
 
             return [mainRow, detailRow]
         }
