@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { executeSearch, getScroll, portForTestFile, setScroll } from './helpers.mjs';
 
-test('long live sessions keep all logical rows accessible while windowing the DOM', async ({page, request}, info) => {
+test('long live sessions retain searchable rows and only construct open details', async ({page, request}, info) => {
   const dir = await mkdtemp(join(tmpdir(), 'peek-window-e2e-'));
   const port = portForTestFile(info), url = 'http://127.0.0.1:' + port;
   const bin = join(dir, 'peek'), config = join(dir, 'empty.toml');
@@ -53,8 +53,8 @@ test('long live sessions keep all logical rows accessible while windowing the DO
     for (let i=0; i<n; i+=20) await send(i,Math.min(i+20,n));
 
     const rows = page.locator('.log-row');
-    await expect.poll(() => rows.count()).toBeLessThan(110);
-    await expect(page.locator('.log-window-spacer')).toHaveCount(1);
+    await expect(rows).toHaveCount(n);
+    await expect(page.locator('.detail-row > *')).toHaveCount(0);
     await expect.poll(() => page.evaluate(() => {
       const c=document.querySelector('.log-container');return c.scrollHeight-c.scrollTop-c.clientHeight;
     })).toBeLessThan(5);
@@ -77,16 +77,42 @@ test('long live sessions keep all logical rows accessible while windowing the DO
     expect(Math.abs((await getScroll(page))-expandedScroll)).toBeLessThanOrEqual(30);
     await setScroll(page,999999);
     await expect(rows.last()).toContainText('win-0360');
-    // Expanded rows are retained as sparse islands, not silently collapsed.
+    // Expanded details stay intact when offscreen.
     await expect(selected).toHaveClass(/expanded/);
     await setScroll(page,expandedScroll);
     await expect(selected.locator('xpath=following-sibling::*[1]')).toBeVisible();
     await selected.locator('.col-chevron').click();
     await expect(selected).not.toHaveClass(/expanded/);
+    await expect(selected.locator('xpath=following-sibling::*[1]').locator(':scope > *')).toHaveCount(0);
     expect(Math.abs((await getScroll(page))-expandedScroll)).toBeLessThanOrEqual(30);
 
+    // The full document search and accessibility tree can locate an
+    // offscreen log. Headless Chromium's window.find() itself returns false
+    // even on a minimal static page, so don't assert on that UI API.
+    await page.evaluate(() => window.getSelection().removeAllRanges());
+    await setScroll(page,999999);
+    const cdp=await page.context().newCDPSession(page);
+    await cdp.send('DOM.enable');
+    const {searchId,resultCount}=await cdp.send('DOM.performSearch',{query:'win-0001'});
+    expect(resultCount).toBeGreaterThanOrEqual(1);
+    await cdp.send('DOM.discardSearchResults',{searchId});
+    const ax=await cdp.send('Accessibility.getFullAXTree');
+    expect(ax.nodes.some(node => !node.ignored && node.role?.value === 'StaticText' &&
+      node.name?.value === 'win-0001')).toBe(true);
+    await cdp.detach();
+    const firstChevron = rows.first().locator('.col-chevron');
+    await firstChevron.focus();
+    await firstChevron.press('Enter');
+    await expect(firstChevron).toHaveAttribute('aria-expanded','true');
+    const firstDetail=rows.first().locator('xpath=following-sibling::*[1]');
+    await expect(firstDetail.locator('.stack-trace')).toContainText('at ExampleTwo');
+    await expect(firstDetail.locator('.field-key[data-field=service]')).toHaveClass(/pinned/);
+    await firstChevron.press('Space');
+    await expect(firstChevron).toHaveAttribute('aria-expanded','false');
+    await expect(firstDetail.locator(':scope > *')).toHaveCount(0);
+
     // Keyboard focus and a text selection remain on an existing logical row,
-    // even if the scroll window moves away.
+    // even if the scroll position moves away.
     await selected.locator('.row-copy-btn').focus();
     await setScroll(page,999999);
     await expect(selected.locator('.row-copy-btn')).toBeFocused();
@@ -99,35 +125,42 @@ test('long live sessions keep all logical rows accessible while windowing the DO
     });
     await setScroll(page,999999);
     expect(await page.evaluate(() => window.getSelection().toString())).toBe(message);
+    await selected.evaluate(el => { el.__retainedByTest = true; });
+    // A real append keeps the same DOM node, focus and selected text.
+    proc.stdin.write(lines.slice(n,n+5).join('\n')+'\n');
+    await expect(page.locator('.peek-records')).toHaveText('365 records');
+    await expect(rows.last()).toContainText('win-0365');
+    expect(await selected.evaluate(el => el.__retainedByTest)).toBe(true);
+    expect(await page.evaluate(() => window.getSelection().toString())).toBe(message);
     await page.evaluate(() => window.getSelection().removeAllRanges());
 
-    // Viewport/density changes should rematerialise the correct logical region.
+    // Viewport/density changes should render the correct logical region.
     await page.setViewportSize({width:390,height:844});
     await page.locator('.density-btn').first().click();
     await setScroll(page,0);
     await expect(rows.first()).toContainText('win-0001');
     expect(await visibleMessage()).toMatch(/^win-/);
     await setScroll(page,999999);
-    await expect(rows.last()).toContainText('win-0360');
+    await expect(rows.last()).toContainText('win-0365');
     expect(await visibleMessage()).toMatch(/^win-/);
 
     // Auto-follow stays disabled until explicitly enabled; appends preserve scroll.
     await setScroll(page,700);
     const beforeAppend = await getScroll(page);
-    proc.stdin.write(lines.slice(n,n+5).join('\n')+'\n');
-    await expect(page.locator('.peek-records')).toHaveText('365 records');
+    proc.stdin.write(lines.slice(n+5,n+7).join('\n')+'\n');
+    await expect(page.locator('.peek-records')).toHaveText('367 records');
     await expect.poll(async()=>Math.abs((await getScroll(page))-beforeAppend)).toBeLessThanOrEqual(15);
     await page.locator('.auto-scroll-checkbox').check();
-    await send(n+5,n+10);
+    await send(n+7,n+10);
     await expect.poll(() => page.evaluate(() => {
       const c=document.querySelector('.log-container');return c.scrollHeight-c.scrollTop-c.clientHeight;
     })).toBeLessThan(5);
 
-    // Query replacement must tear down the window completely.
+    // Query replacement removes obsolete logical rows.
     await executeSearch(page,'message:"win-0369"');
     await expect(rows).toHaveCount(1);
     await expect(rows.first()).toContainText('win-0369');
-    await expect(page.locator('.log-window-spacer')).toHaveCount(0);
+    await expect(page.locator('.detail-row > *')).toHaveCount(0);
     expect(errors).toEqual([]);
   } finally {
     if (proc && proc.exitCode===null && proc.signalCode===null) {

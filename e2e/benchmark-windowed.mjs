@@ -6,6 +6,7 @@
  * node e2e/benchmark-windowed.mjs baseline-bin variant-bin [rows=1000] [pairs=3]
  * optional CHROMIUM_BIN for an installed Chromium; PEEK_BENCH_SCREEN_DIR for PNGs.
  * PEEK_BENCH_ORDER=AA1,AA2 or A,B / B,A runs a bounded pair only;
+ * PEEK_BENCH_THIRD_BIN plus an order containing C compares another variant.
  * PEEK_BENCH_REP labels separately locked pairs for aggregation.
  */
 import { chromium } from 'playwright';
@@ -147,36 +148,61 @@ async function run(label, binary, rep) {
         ...await snapshot(page,cdp,browserSession)});
     }
     // Compare exact same scroll offsets relative to logical list height.
+    // Time until the target log is visible, not just a fixed number of frames.
     await page.locator('.auto-scroll-checkbox').uncheck();
     const previous = await metrics(cdp);
     const scrolls = await page.evaluate(async () => {
       const c = document.querySelector('.log-container'), values = [];
+      const rowHeight = document.querySelector('.log-row > .col-time').getBoundingClientRect().height;
       for (const fraction of [0,.25,.75,.5,1,.15,.95,0]) {
+        const desired = Math.round((c.scrollHeight - c.clientHeight) * fraction);
         const t = performance.now();
-        c.scrollTop = Math.round((c.scrollHeight - c.clientHeight) * fraction);
-        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
-        const ms=performance.now()-t;
-        // Fixed-cost visibility samples; do not traverse all rows when timing scroll.
-        const rect=c.getBoundingClientRect();
-        const top=rect.top+document.querySelector('.log-table-header').offsetHeight;
-        const seen=new Map();
-        for (let y=top+5; y<rect.bottom-2; y+=18) {
-          const row=document.elementFromPoint(rect.left+50,y)?.closest('.log-row');
-          if(row) seen.set(row.dataset.id,row.querySelector('.col-msg-text').textContent);
-        }
-        values.push({fraction,ms,visible:seen.size,
-          first:[...seen.values()][0]?.match(/bench-(\d+)/)?.[1]||null});
+        c.scrollTop = desired;
+        const expected = Math.floor(desired / rowHeight) + 1;
+        const rect = c.getBoundingClientRect();
+        const top = rect.top + document.querySelector('.log-table-header').offsetHeight;
+        let first = null, visible = 0, frames = 0;
+        do {
+          await new Promise(r => requestAnimationFrame(r));
+          frames++;
+          const seen = new Map();
+          for (let y=top+5; y<rect.bottom-2; y+=18) {
+            const row = document.elementFromPoint(rect.left+50,y)?.closest('.log-row');
+            if (row) seen.set(row.dataset.id,row.querySelector('.col-msg-text').textContent);
+          }
+          visible = seen.size;
+          first = Number([...seen.values()][0]?.match(/bench-(\d+)/)?.[1] || 0) || null;
+          if (first !== null && Math.abs(expected - first) <= 1 && visible > 0) break;
+        } while (frames < 120 && performance.now() - t < 5000);
+        values.push({fraction,ms:performance.now()-t,visible,first,expected,frames,
+          correct:first !== null && Math.abs(expected - first) <= 1 && visible > 0});
       }
       return values;
     });
-    const scrollMetrics = delta(await metrics(cdp),previous);
+    if (scrolls.some(s => !s.correct)) throw new Error('jump did not display target row: ' + JSON.stringify(scrolls));
+    const scrollMetrics = delta(await metrics(cdp), previous);
+    // Headless Chromium does not expose its browser Find UI. Test the
+    // native document-search substrate with a uniquely identifiable offscreen
+    // record instead; a viewport-only variant may omit it.
+    const documentSearch = await page.evaluate(async () => {
+      const c = document.querySelector('.log-container');
+      c.scrollTop = c.scrollHeight;
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      return {offscreen: ![...document.querySelectorAll('.log-row .col-msg-text')]
+        .some(el => el.textContent.startsWith('bench-1 ') &&
+          el.getBoundingClientRect().bottom >= c.getBoundingClientRect().top)};
+    });
+    await cdp.send('DOM.enable');
+    const {searchId,resultCount}=await cdp.send('DOM.performSearch',{query:'bench-1 request completed'});
+    await cdp.send('DOM.discardSearchResults',{searchId});
+    documentSearch.matches = resultCount;
     if (process.env.PEEK_BENCH_SCREEN_DIR && rep === 0) {
       await page.screenshot({path: join(process.env.PEEK_BENCH_SCREEN_DIR, label + '.png')});
     }
     const stats = await (await fetch(url + '/stats')).json();
     if (stats.total_logs !== count) throw new Error('server count mismatch: '+JSON.stringify(stats));
     if (errors.length) throw new Error('page errors: '+errors.join('; '));
-    return {label,rep,results,scrolls,scrollMetrics};
+    return {label,rep,results,scrolls,scrollMetrics,documentSearch};
   } finally {
     await browserSession.detach();
     await context.close();
@@ -196,8 +222,9 @@ try {
   // A caller sharing a runner can release its measurement lock between pairs.
   const selected = process.env.PEEK_BENCH_ORDER?.split(',');
   const binaries = {AA1:base,AA2:base,A:base,B:variant};
+  if (process.env.PEEK_BENCH_THIRD_BIN) binaries.C=process.env.PEEK_BENCH_THIRD_BIN;
   if (selected && (!selected.length || selected.some(x=>!Object.hasOwn(binaries,x)))) {
-    throw new Error('PEEK_BENCH_ORDER accepts AA1,AA2,A,B');
+    throw new Error('PEEK_BENCH_ORDER accepts AA1,AA2,A,B, and C if PEEK_BENCH_THIRD_BIN is supplied');
   }
   const orders = selected ? [[Number(process.env.PEEK_BENCH_REP || '0'), selected.map(x=>[x,binaries[x]])]]
     : [[-1,[['AA1',base],['AA2',base]]],

@@ -33,7 +33,7 @@ applyTo: '**/*.js,**/*.mjs,**/*.cjs,**/index.html'
 - Column widths are controlled via `gridTemplateColumns` on the grid container
 - Column pinning: users click field keys in expanded detail rows
 - Column resize: drag handles on column headers manipulate `gridTemplateColumns`
-- Large live lists mount viewport rows and preserve logical offsets with spacers. Keep expanded/focused/selected rows mounted; never infer logical log count from rendered DOM count. Small query snapshots retain full rendering.
+- Retain existing row nodes on appends and update only affected pinned columns; materialize detail fields on expansion and discard them on collapse. Keep every logical main row attached for document search and keyboard navigation. Keep focus/selection on surviving rows.
 
 ### Scroll Preservation
 

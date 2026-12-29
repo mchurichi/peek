@@ -151,7 +151,7 @@ BadgerDB keys: `log:{timestamp_nano}:{id}` — enables time-range key seeking.
 - VanJS reactive state via `van.state()` and `van.derive()`
 - Immutable state updates only — replace arrays/objects, never mutate
 - Grid-based table using CSS Grid with `display: contents` rows, not `<table>`
-- Long live log lists (>200 records) window mounted DOM rows around the viewport with full-width spacer grid items. Keep the logical count and scroll extent, retain expanded/focused/selected rows, and test transitions back to capped query snapshots with `e2e/windowed.spec.mjs`. No new JS dependencies.
+- Reconcile live log rows by stable entry identity; retain the main row DOM for document search, keyboard focus and selection. Construct hidden detail fields on expansion and release them on collapse. Preserve scroll synchronously when changing rows/columns. Test long sessions, field interactions and capped query snapshots with `e2e/windowed.spec.mjs`. No new JS dependencies.
 - Column pinning: click field keys in expanded detail rows
 - Column resize: drag handles manipulate `gridTemplateColumns`
 - Search bar: transparent `<input>` over a syntax-highlight `<div>` (`.search-highlight`) for Lucene token coloring

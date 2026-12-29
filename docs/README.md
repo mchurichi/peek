@@ -177,18 +177,18 @@ The combined parser comparison [#113](https://github.com/mchurichi/peek/issues/1
 
 For comparisons use a quiet Linux amd64 host (suggested reference: four cores, 8 GiB RAM, local SSD). Record revision, Go version, CPU, GOMAXPROCS, resource limits, filesystem and cache conditions. Keep them fixed across repeated runs. Treat short smoke timings as execution checks only.
 
-### Browser log window experiment
+### Browser log rendering experiments
 
-Issue #100 compares the existing full-DOM log list with viewport-windowed rendering after a live session exceeds 200 rows. The initial HTTP query and WebSocket snapshot remain capped at 100; the benchmark builds the larger client list by sending actual stdin events after the client subscribes. Expanded and focused rows, and rows spanned by an existing selection, remain mounted. Hidden fields of newly mounted windowed rows are materialized on expansion rather than during scrolling. The UI has no new dependencies. Browser Find and assistive technologies can inspect only mounted rows; application queries remain the way to search all stored logs.
+Issue #100 compares the original full-DOM rebuild, a viewport-only prototype and stable incremental rendering. The initial HTTP query and WebSocket snapshot remain capped at 100; the benchmark builds a larger live list by sending actual stdin events after the client subscribes. The incremental candidate keeps all main rows attached, reuses surviving nodes on appends, updates only affected pinned columns, creates detail fields on expansion and releases them on collapse. It preserves document search and keyboard focus/selection for surviving records; unlike viewport-only rendering it does not bound the main-row DOM size at arbitrarily large row counts. No new UI dependencies.
 
-Build the two revisions separately with the same Go flags, install the existing Playwright test dependencies and Chromium, then run:
+Build the revisions separately with the same Go flags, install the existing Playwright test dependencies and Chromium, then run:
 
 ```bash
-mise exec -- node e2e/benchmark-windowed.mjs /path/to/baseline/peek /path/to/variant/peek 1000 3
+mise exec -- node e2e/benchmark-windowed.mjs /path/to/baseline/peek /path/to/variant/peek 500 3
 mise exec -- npx playwright test e2e/windowed.spec.mjs
 ```
 
-Optional environment variables: `CHROMIUM_BIN` for an existing Chromium executable, `PEEK_BENCH_PORT` for an isolated port (default 19213), and `PEEK_BENCH_SCREEN_DIR` for screenshots. Use `PEEK_BENCH_ORDER=AA1,AA2` or `A,B` / `B,A` with `PEEK_BENCH_REP` to measure pairs independently and release a shared runner between pairs. The benchmark generates equal deterministic inputs, starts a fresh CLI and temporary database per sample, measures each 25-log batch until the logical count and newest displayed row match, and reports paired A/A and interleaved A/B samples. CDP script/layout/task durations, browser CPU, DOM count, post-GC JS heap, and optional Linux browser PSS are browser metrics, not Go process memory. Browser PSS is a checkpoint, not peak memory; unavailable values are null. Scroll timings represent two animation frames after a scroll-to-position action. The browser benchmark is manual, not a CI timing gate. Run on a quiet host; keep viewport and Chromium fixed.
+Optional environment variables: `CHROMIUM_BIN` for an existing Chromium executable, `PEEK_BENCH_PORT` for an isolated port (default 19213), and `PEEK_BENCH_SCREEN_DIR` for screenshots. Use `PEEK_BENCH_ORDER=AA1,AA2` or `A,B` / `B,A` with `PEEK_BENCH_REP` to measure pairs independently; set `PEEK_BENCH_THIRD_BIN` and include `C` in the order to compare a third implementation. The benchmark generates equal deterministic inputs, starts a fresh CLI and temporary database per sample, measures each 25-log batch until the logical count and newest displayed row match, and verifies the stored count. CDP script/layout/task durations, browser CPU, DOM count, post-GC JS heap, and optional Linux browser PSS are browser metrics, not Go process memory. Browser PSS is a checkpoint, not peak memory; unavailable values are null. Each scrollbar jump times the first animation frame at which the expected row is visible (within one row of the sampled position), bounded at 120 frames / five seconds. The document-search probe examines an offscreen record via Chromium's DOM search, not the browser's Find toolbar, which is unavailable in headless mode. The browser benchmark is manual, not a CI timing gate. Run on a quiet host; keep viewport and Chromium fixed.
 
 ### Benchmark artifacts
 

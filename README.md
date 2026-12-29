@@ -301,7 +301,7 @@ peek db clean --level DEBUG --force
 
 ## Query Syntax
 
-In a long live session, the web UI renders the rows near the current scroll position rather than keeping every row in the browser's DOM. The record count and application query still include the logical live session and stored logs respectively. Browser Find operates on mounted rows; use Peek's search box to search stored logs.
+Live records remain available in the page; expand a log row to see its fields. The row chevron supports Enter or Space. Use Peek's search box to query all stored logs, including fields and records outside the displayed snapshot.
 
 Peek supports ElasticSearch Lucene query syntax:
 
