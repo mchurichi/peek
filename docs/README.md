@@ -120,6 +120,11 @@ high is target + headroom; headroom is max(16 MiB, two memtables + one value-log
 segment capped at 64 MiB). Resume low is high minus max(1 MiB, headroom/8).
 The free-space reserve is max(64 MiB, two memtables + two value-log segments
 capped at 64 MiB each) and remains enabled when size trimming is disabled.
+Windows/NTFS may allocate an entire mmap extent rather than sparse physical
+blocks: headroom and the reserve allow four configured memtable sizes plus four
+value-log segment sizes (active and next extents, each mapped at twice the
+configured length). Windows also caps new value-log segments at 64 MiB when
+size trimming is disabled; this changes only engine allocation, not eviction.
 Read current values from `/retention`. Directory measurement runs periodically
 and after byte thresholds, with a minimum 100 ms sampling interval. Writes
 reserve their already-encoded sizes plus framing slack against the last

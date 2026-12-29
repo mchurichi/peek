@@ -293,6 +293,11 @@ func TestSmallTargetAllowsMaximumFileRecordAndLegacyFormat(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() {
+		if s != nil {
+			_ = s.Close()
+		}
+	}()
 	big := strings.Repeat("\x01", 256<<10)
 	in := &LogEntry{ID: "max-file-line", Timestamp: time.Now(), Raw: big, Message: big}
 	if err := s.CommitSource("file", nil, []byte("done"), []*LogEntry{in}); err != nil {
@@ -301,6 +306,7 @@ func TestSmallTargetAllowsMaximumFileRecordAndLegacyFormat(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
+	s = nil
 	// Same Badger version/default options as old releases; no generation or
 	// API/storage encoding change. Decode both exact JSON values directly.
 	raw, err = badger.Open(badger.DefaultOptions(path).WithLogger(nil))

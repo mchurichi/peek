@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"sync"
@@ -83,6 +84,12 @@ type retentionState struct {
 // through native Badger value pointers on smaller tables.
 func retentionOptions(path string, target int64) badger.Options {
 	opts := badger.DefaultOptions(path).WithLogger(nil).WithSyncWrites(true)
+	// NTFS expands mmap file length into allocated extents. Even with size
+	// trimming disabled, bound value-log segments so the free-space reserve
+	// can cover the next rewrite/rotation; the setting still disables eviction.
+	if runtime.GOOS == "windows" {
+		opts = opts.WithValueLogFileSize(64 * mib)
+	}
 	if target > 0 {
 		opts = opts.WithMemTableSize(max(8*mib, min(opts.MemTableSize, target/4))).
 			WithValueLogFileSize(max(4*mib, min(64*mib, target/4))).
@@ -97,6 +104,13 @@ func retentionOptions(path string, target int64) badger.Options {
 func newRetention(target int64, days int, opts badger.Options, gc func(float64) error) *retentionState {
 	overhead := max(16*mib, 2*opts.MemTableSize+min(opts.ValueLogFileSize, 64*mib))
 	reserve := max(64*mib, 2*opts.MemTableSize+2*min(opts.ValueLogFileSize, 64*mib))
+	if runtime.GOOS == "windows" {
+		// Badger maps twice the configured segment size on Windows. NTFS
+		// can allocate all of that space up front, even on empty stores.
+		// Allow the active and next rotating memtable/value-log extents.
+		overhead = max(overhead, 4*opts.MemTableSize+4*opts.ValueLogFileSize)
+		reserve = max(reserve, overhead)
+	}
 	high, resume := int64(0), int64(0)
 	if target > 0 {
 		high = min(target, math.MaxInt64-overhead) + overhead
