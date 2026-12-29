@@ -53,13 +53,14 @@ func ConvertDatabase(source, output string, compact bool) (result ConversionResu
 		return result, fmt.Errorf("destination must not exist: %s", output)
 	}
 
-	// Read-only Badger locking prevents concurrent writes; the source must
-	// have shut down cleanly. No Peek constructor/retention is used here.
-	src, _, err := openStorageDatabase(source, true)
+	// Hold the source lock until the verified copy is published. Windows
+	// uses a disposable source snapshot because Badger rejects read-only
+	// opens there. No Peek constructor/retention is used here.
+	src, closeSource, err := openConversionSource(source, parent)
 	if err != nil {
 		return result, fmt.Errorf("open source for conversion (stop Peek first): %w", err)
 	}
-	defer src.Close()
+	defer closeSource()
 
 	// Stage next to the destination, never in the source. A killed conversion
 	// can leave a .peek-convert-* directory, but not the requested output.
@@ -83,7 +84,7 @@ func ConvertDatabase(source, output string, compact bool) (result ConversionResu
 
 	// Ensure persisted keys and logical entries (not just a record count)
 	// match. Open independently after close; all non-log values are exact.
-	dst, err = badger.Open(storageOptions(stage, true, compact))
+	dst, err = openConversionVerification(stage, compact)
 	if err != nil {
 		return result, fmt.Errorf("reopen converted database: %w", err)
 	}

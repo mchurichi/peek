@@ -43,7 +43,7 @@ func makeLegacy(t *testing.T, path string, e *LogEntry) {
 		if err := tx.Set([]byte(followPrefix+"file"), []byte("checkpoint-a")); err != nil {
 			return err
 		}
-		return tx.SetEntry(&badger.Entry{Key: []byte("future:metadata"), Value: []byte{0, 1, 2}, UserMeta: 7})
+		return tx.SetEntry(&badger.Entry{Key: []byte("future:metadata"), Value: []byte{0, 1, 2}, UserMeta: 7, ExpiresAt: uint64(time.Now().Add(24 * time.Hour).Unix())})
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +54,7 @@ func makeLegacy(t *testing.T, path string, e *LogEntry) {
 
 func inspectFormat(t *testing.T, path string, compact bool, count int) ConversionResult {
 	t.Helper()
-	db, err := badger.Open(storageOptions(path, true, compact))
+	db, err := openConversionVerification(path, compact)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,6 +200,36 @@ func TestConvertRoundTripPreservesRecordsAndMetadata(t *testing.T) {
 	if err != nil || len(fields) == 0 {
 		t.Fatalf("fields %+v %v", fields, err)
 	}
+	if stats, err := db.GetStats(); err != nil || stats.TotalLogs != count {
+		t.Fatalf("mixed stats %+v %v, query count %d", stats, err, count)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Rollback of a mixed protected store must preserve both encodings.
+	mixedRollback := filepath.Join(root, "mixed-rollback")
+	mixedResult, err := ConvertDatabase(compact, mixedRollback, false)
+	if err != nil || mixedResult.Logs != 3 || mixedResult.Metadata != 2 {
+		t.Fatalf("mixed rollback %+v %v", mixedResult, err)
+	}
+	if got := inspectFormat(t, mixedRollback, false, 3); got != mixedResult {
+		t.Fatalf("mixed rollback digest %+v != %+v", got, mixedResult)
+	}
+	db, err = NewBadgerStorage(Config{DBPath: mixedRollback})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, total, err := db.Query(AllFilter{}, 20, 0)
+	if err != nil || total != count || !reflect.DeepEqual(got, found) {
+		t.Fatalf("mixed rollback changed query records: %d %v", total, err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = NewBadgerStorage(Config{DBPath: compact})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if deleted, err := db.DeleteByLevel("WARN"); err != nil || deleted != 1 {
 		t.Fatalf("mixed delete %d %v", deleted, err)
 	}
@@ -242,6 +272,9 @@ func TestConvertRoundTripPreservesRecordsAndMetadata(t *testing.T) {
 	if !reflect.DeepEqual(before, snapshots(t, legacy)) {
 		t.Fatal("original changed after rollback")
 	}
+	if matches, _ := filepath.Glob(filepath.Join(root, ".peek-convert-*")); len(matches) != 0 {
+		t.Fatalf("left staging files after successful conversion: %v", matches)
+	}
 }
 
 func TestConvertRejectsRunningCorruptAndExistingDestination(t *testing.T) {
@@ -253,6 +286,8 @@ func TestConvertRejectsRunningCorruptAndExistingDestination(t *testing.T) {
 	}
 	if _, err := ConvertDatabase(src, out, false); err == nil {
 		t.Fatal("converted active source")
+	} else if message := strings.ToLower(err.Error()); !strings.Contains(message, "lock") && !strings.Contains(message, "another process") {
+		t.Fatalf("expected real source lock contention, got %v", err)
 	}
 	if _, err := os.Stat(out); !os.IsNotExist(err) {
 		t.Fatal("published failed conversion")

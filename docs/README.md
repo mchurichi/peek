@@ -325,12 +325,17 @@ advance a checkpoint. Never modify a Badger manifest directly or write binary
 values into a magic-0 store.
 
 `peek db convert --db-path SOURCE --output NEW_PATH [--format binary|json]`
-requires an offline, cleanly shut down source. Source Badger is locked
-read-only; all visible user keys are copied without invoking Peek retention.
+requires an offline, cleanly shut down source. On Linux/macOS, source Badger
+is locked read-only. Badger rejects read-only opens on Windows, so there Peek
+holds the same exclusive Windows LOCK handle as pinned Badger, copies the source
+files into a private temporary snapshot, and opens that snapshot with standard
+Badger locking. It never disables Badger's locks or opens the original
+read-write. All visible user keys are copied without invoking Peek retention.
 Log values are re-encoded; metadata values, user metadata and expiry are copied.
 The destination is staged under a random `.peek-convert-*` sibling directory
-on the destination filesystem. After flush and close, it is reopened read-only
-and its sorted keys, public JSON record values and opaque metadata are hashed
+on the destination filesystem. After flush and close, it is reopened (read-only
+on Linux/macOS, with ordinary Badger locking on Windows) and its sorted keys,
+public JSON record values and opaque metadata are hashed
 with framing and compared with the source; every output log must use the
 requested encoding. A verified copy is renamed to the new path; neither the
 source nor the configured path is changed. Conversion refuses an existing output
@@ -339,8 +344,11 @@ destination path. Interrupted conversions before publication may leave the
 hidden stage for manual cleanup; after checking no conversion is running it
 can be removed. Re-run with a new destination if necessary. This is not an
 in-place migration or a power-loss guarantee. Allow enough free disk for the
-original plus a second complete database and temporary Badger overhead; there
-is no required full in-memory copy. Downgrading requires converting *the current*
+original plus a second complete database and temporary Badger overhead; Windows
+also requires a temporary complete source snapshot (allow for apparent file
+sizes, not just allocated disk blocks), removed after completion. Interrupted
+Windows conversions can leave a `.peek-convert-source-*` snapshot. There is no
+required full in-memory copy. Downgrading requires converting *the current*
 binary database to a fresh JSON directory before opening with an older binary.
 
 Four standard `BenchmarkStoredEnvelope` cases in `pkg/storage` compare legacy

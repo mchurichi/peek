@@ -164,7 +164,8 @@ readable and writable in their original format after upgrading. Use
 `peek db stats` to check the format. Public JSON output is unchanged.
 
 To switch an existing database, **stop Peek first**, make sure you have spare
-disk space for a second complete database, then create a verified copy:
+disk space for a second complete database (on Windows, also a temporary
+source snapshot), then create a verified copy:
 
 ```bash
 peek db convert --db-path ~/.peek/db --output ~/.peek/db-binary
