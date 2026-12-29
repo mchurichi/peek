@@ -82,7 +82,7 @@ These instructions follow [Effective Go](https://go.dev/doc/effective_go) and id
 - "Do not communicate by sharing memory; instead, share memory by communicating"
 - Use the existing `sync.RWMutex` for shared storage lifecycle and counters; use Badger transactions for atomic data updates.
 - Keep lock ownership explicit and consistent with existing storage lifecycle rules. Avoid holding locks over long scans when a safe database reference can be copied first.
-- WebSocket broadcast uses a channel-based worker, not direct writes from handlers
+- Live broadcast uses a bounded channel per subscriber, never direct network writes from ingestion; the #99 SSE handler drains its own queue and cancels slow clients.
 - Use buffered channels as semaphores to limit concurrency
 - Launch goroutines only when the caller has a way to observe completion (channel, `sync.WaitGroup`, or context)
 

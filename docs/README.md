@@ -134,6 +134,14 @@ Response:
 ### WS /logs
 WebSocket endpoint for real-time log streaming
 
+### POST /logs/sse (experiment #99 only)
+
+Uses the same subscription JSON (`action: "subscribe"`, `query`, optional `start` and `end`) and result/live payloads as WebSocket, framed as `data: <JSON>\n\n`. The browser experiment uses a streaming POST via Fetch rather than EventSource GET: this preserves long query strings and avoids putting queries in the URL. Open `/?transport=sse`; ordinary pages still use WS. Subscription changes abort the old response and open another POST with a fresh snapshot. Reconnects fetch a fresh matching snapshot (the first 100 in storage order, as for WS); neither transport promises cursor-based durable event replay. A bounded 100-entry queue and timeout disconnect slow subscribers, and the database remains the source of truth. Both transports apply the same filters and time ranges, and only committed records are broadcast. The browser ignores stale frames after resubscription. HTTP proxies may buffer event streams, and older browsers may not support streaming Fetch; compatibility beyond tested Chromium is not established.
+
+The opt-in comparison harness under `internal/benchmark/transport/bench.py` accepts independently built baseline and variant executables. Requires Python 3 and aiohttp; no application dependency. It uses fresh databases, deterministic log content, identical paced stdin and client workloads, and a counting TCP byte proxy for actual application-layer HTTP/1.1, WS and SSE framing. It includes subscribe and resubscribe requests, response snapshots and reconnect; TCP/IP headers, TLS, unrelated browser requests and client-process CPU are not included. Each workload has same-binary A/A controls and interleaved paired runs. Measure actual throughput at the configured pace, not theoretical maximum capacity. Independent Chromium E2E regressions verify filter changes and reconnecting after a restart. The original component benchmarks do not measure live transport.
+
+For independent binaries in a writable results directory, run `python internal/benchmark/transport/bench.py /path/base-peek /path/sse-peek --aa 2 --pairs 5 --per-phase 400`. Its default scratch parent is the baseline executable's directory (override with `--db-root`), so both variants use the same filesystem. Run `node internal/benchmark/transport/browser.mjs /path/base-peek /path/sse-peek` with the existing Playwright installation to measure actual Chromium DOM appearance latency, renderer task time, heap and nodes on a fixed paced stream; use `PEEK_EXP_CHROMIUM` for a locally installed browser and `PEEK_EXP_DB_ROOT` to override the scratch parent.
+
 ## Datetime Sliding Behavior
 
 - Relative presets (`15m`, `1h`, `6h`, `24h`, `7d`) use a single query/subscribe setup, then slide client-side.

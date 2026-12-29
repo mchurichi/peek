@@ -1225,6 +1225,8 @@
         const SLIDING_GRACE_MS = 120000
 
         let ws = null
+        const sseMode = new URLSearchParams(location.search).get("transport") === "sse"
+        let sseController = null
         let slidingTimer = null
         let queryInputEl = null
         let queryHighlightEl = null
@@ -1457,7 +1459,9 @@
                 pruneLogsForSlidingWindow()
                 restartSlidingTimerIfNeeded()
 
-                if (ws && ws.readyState === WebSocket.OPEN) {
+                if (sseMode) {
+                    connectSSE()
+                } else if (ws && ws.readyState === WebSocket.OPEN) {
                     const { start: ws_start, end: ws_end } = getTimeRange()
                     const wsMsg = {action: "subscribe", query: q || "*"}
                     if (ws_start) wsMsg.start = ws_start
@@ -1488,25 +1492,79 @@
                 ws.send(JSON.stringify(wsMsg))
                 startSlidingTimerIfNeeded()
             }
-            ws.onmessage = ev => {
-                const data = JSON.parse(ev.data)
-                if (data.type === "log") {
-                    if (logs.val.some(e => e.id === data.entry.id)) return
-                    logs.val = [...logs.val, data.entry]
-                    totalCount.val = logs.val.length
-                    pruneLogsForSlidingWindow()
-                } else if (data.type === "results") {
-                    logs.val = data.logs || []
-                    totalCount.val = data.total
-                    pruneLogsForSlidingWindow()
-                }
-            }
+            ws.onmessage = ev => receiveLiveMessage(JSON.parse(ev.data))
             ws.onerror = () => { wsStatus.val = "error" }
             ws.onclose = () => {
                 wsStatus.val = "disconnected"
                 stopSlidingTimer()
                 setTimeout(connectWebSocket, 3000)
             }
+        }
+
+        function receiveLiveMessage(data) {
+            if (data.type === "log") {
+                if (logs.val.some(e => e.id === data.entry.id)) return
+                logs.val = [...logs.val, data.entry]
+                totalCount.val = logs.val.length
+                pruneLogsForSlidingWindow()
+            } else if (data.type === "results") {
+                logs.val = data.logs || []
+                totalCount.val = data.total
+                pruneLogsForSlidingWindow()
+            }
+        }
+
+        // The experimental mode uses a POST SSE subscription so queries do
+        // not travel in URLs. On query changes, abort the old stream; an
+        // identity check prevents stale results or reconnect timers.
+        async function connectSSE() {
+            sseController?.abort()
+            const controller = new AbortController()
+            sseController = controller
+            const { start, end } = getTimeRange()
+            const msg = {action: "subscribe", query: query.val || "*"}
+            if (start) msg.start = start
+            if (end) msg.end = end
+            try {
+                const response = await fetch("/logs/sse", {
+                    method: "POST",
+                    headers: {"Content-Type": "application/json", "Accept": "text/event-stream"},
+                    body: JSON.stringify(msg),
+                    signal: controller.signal
+                })
+                if (!response.ok || !response.body) throw new Error("SSE subscription failed")
+                if (sseController !== controller) return
+                wsStatus.val = "connected"
+                startSlidingTimerIfNeeded()
+                const reader = response.body.getReader()
+                const decoder = new TextDecoder()
+                let buffer = ""
+                try {
+                    while (sseController === controller) {
+                        const { value, done } = await reader.read()
+                        if (done || sseController !== controller) break
+                        buffer += decoder.decode(value, {stream: true})
+                        let end
+                        while ((end = buffer.indexOf("\n\n")) >= 0) {
+                            const frame = buffer.slice(0, end)
+                            buffer = buffer.slice(end + 2)
+                            if (frame.startsWith("data: ")) receiveLiveMessage(JSON.parse(frame.slice(6)))
+                        }
+                    }
+                } finally {
+                    await reader.cancel().catch(() => {})
+                    reader.releaseLock()
+                }
+            } catch (error) {
+                if (controller.signal.aborted) return
+                console.error("SSE subscription error:", error)
+            }
+            if (sseController !== controller) return
+            wsStatus.val = "disconnected"
+            stopSlidingTimer()
+            setTimeout(() => {
+                if (sseController === controller) connectSSE()
+            }, 3000)
         }
 
         async function loadStats() {
@@ -3099,7 +3157,8 @@
         })()
 
         van.add(document.body, App())
-        connectWebSocket()
+        if (sseMode) connectSSE()
+        else connectWebSocket()
         loadStats()
         fetchFields()
         executeQuery()
