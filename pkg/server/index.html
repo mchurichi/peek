@@ -2906,7 +2906,7 @@
         function WindowedRows(bodyEl, initialExpanded) {
             let entries = [], cols = null
             let rowHeight = 34
-            let frame = 0, targetScroll = null, followEnd = false
+            let frame = 0, targetScroll = null, restorationOrigin = null, followEnd = false
             let mounted = new Map()
             let spacers = new Map()
             const expandedIds = new Set(initialExpanded)
@@ -2921,6 +2921,7 @@
             function schedule(scroll = null, end = false) {
                 if (scroll !== null || end) {
                     targetScroll = scroll
+                    restorationOrigin = container.scrollTop
                     followEnd = end
                 }
                 if (!frame) frame = requestAnimationFrame(draw)
@@ -2928,6 +2929,11 @@
 
             function draw() {
                 frame = 0
+                // A newer user scroll wins over an earlier pin/expand or
+                // data-update restoration queued for this animation frame.
+                if (targetScroll !== null && Math.abs(container.scrollTop - restorationOrigin) > 2) {
+                    targetScroll = null
+                }
                 // Existing cells report the actual CSS density height; expanded
                 // details stay mounted and their real height contributes to offsets.
                 const sample = bodyEl.querySelector('.log-row > .col-time')
@@ -3033,6 +3039,7 @@
                 if (followEnd) container.scrollTop = container.scrollHeight
                 else if (targetScroll !== null) container.scrollTop = scroll
                 targetScroll = null
+                restorationOrigin = null
                 followEnd = false
             }
 
