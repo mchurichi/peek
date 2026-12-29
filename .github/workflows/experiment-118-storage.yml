@@ -1,0 +1,40 @@
+name: "Experiment #118: verified baseline storage"
+on:
+  push:
+    branches: ['experiment/118-compressed-segments']
+    paths: ['.github/workflows/experiment-118-storage.yml']
+permissions:
+  contents: read
+jobs:
+  baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Build exact released baseline
+        run: |
+          mkdir -p results-segment
+          git worktree add --detach "$RUNNER_TEMP/peek-base" 7315525993d63783b192778af48672aeb6d9c729
+          (cd "$RUNNER_TEMP/peek-base" && go build -trimpath -ldflags='-s -w' -o "$RUNNER_TEMP/peek-baseline" ./cmd/peek)
+          { echo baseline=7315525993d63783b192778af48672aeb6d9c729; go version; lscpu; free -m; df -T "$RUNNER_TEMP"; sha256sum "$RUNNER_TEMP/peek-baseline"; } > results-segment/environment.txt
+      - name: Baseline smoke and complete A/A measurements
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/experiments/segments.py "$RUNNER_TEMP/peek-baseline" --suite follow-structured --scale .01 --aa 1 --root "$RUNNER_TEMP" | tee results-segment/smoke.jsonl
+          python3 scripts/experiments/segments.py "$RUNNER_TEMP/peek-baseline" --aa 1 --root "$RUNNER_TEMP" | tee results-segment/baseline.jsonl
+      - name: Save results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: segments-baseline-results
+          path: results-segment/
+          retention-days: 30
