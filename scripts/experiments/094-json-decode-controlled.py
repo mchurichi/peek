@@ -182,6 +182,14 @@ def main():
                         pair[label]=run(binary,rows,mode,a.db_root)
                         print(json.dumps(dict(pair[label],mode=mode,mix=mix,group=group,pair=i+1,arm=label)),flush=True)
                     result[group].append({k:100*(pair['right'][k]/pair['left'][k]-1) if pair['left'][k] else None for k in metrics})
-            print(json.dumps({'summary':{'mode':mode,'mix':mix,group:{k:{'median_delta_pct':statistics.median(z[k] for z in pairs if z[k] is not None),'min':min(z[k] for z in pairs if z[k] is not None),'max':max(z[k] for z in pairs if z[k] is not None)} for k in metrics} for group,pairs in result.items() if pairs}}),flush=True)
+            summary={'mode':mode,'mix':mix}
+            for group,pairs in result.items():
+                if not pairs: continue
+                summary[group]={}
+                for k in metrics:
+                    values=[z[k] for z in pairs if z[k] is not None]
+                    if values:
+                        summary[group][k]={'median_delta_pct':statistics.median(values),'min':min(values),'max':max(values)}
+            print(json.dumps({'summary':summary}),flush=True)
 
 if __name__=='__main__': main()
