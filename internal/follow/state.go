@@ -25,8 +25,8 @@ const (
 	maxLine        = 256 << 10
 	chunkSize      = 64 << 10
 	batchRecords   = 256
-	catchUpChunk   = 2 * chunkSize
-	catchUpRecords = 2 * batchRecords
+	catchUpChunk   = 4 * chunkSize
+	catchUpRecords = 4 * batchRecords
 	pollInterval   = 250 * time.Millisecond
 	drainGrace     = 5 * time.Second
 )

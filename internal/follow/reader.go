@@ -91,6 +91,13 @@ func (m *Manager) read(s *source, g *generation, r *cursor, now time.Time) (bool
 	// Allow one large bounded round only when there is no other source or
 	// open generation to starve. Do not wait to accumulate records.
 	readLimit, lineLimit := m.batchLimits(size - r.pos)
+	if readLimit > chunkSize && m.CatchUpGuard != nil {
+		if release := m.CatchUpGuard(); release != nil {
+			defer release()
+		} else {
+			readLimit, lineLimit = chunkSize, batchRecords
+		}
+	}
 	data := m.buf[:min(size-r.pos, int64(readLimit))]
 	n, err := r.file.ReadAt(data, r.pos)
 	if err != nil && err != io.EOF {

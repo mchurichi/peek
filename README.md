@@ -151,7 +151,7 @@ Check `discovery_errors`, each source's `last_error`, `lag`, `gap_count`, `gaps`
 
 Peek waits for LF or CRLF in file mode. Empty lines, invalid UTF-8, lines over 256 KiB before LF and forced-format mismatches are counted as rejections. Their complete byte ranges are consumed. Check `rejected` and `last_rejection` on each generation. Auto detection keeps the existing raw fallback. An unfinished line stays pending until completed or its generation becomes unavailable.
 
-Peek tracks up to 32 primary paths and 64 retained file handles. Unavailable inputs retry with backoff. If limits are reached, narrow the patterns and check diagnostics. [Recovery details and limits](docs/README.md#file-recovery) describe the discovery and history bounds.
+Peek tracks up to 32 primary paths and 64 retained file handles. Single-file backlog catch-up uses larger synced batches only when neither a live dashboard connection nor an active REST query is present; normal live delivery retains the standard batch cap. Unavailable inputs retry with backoff. If limits are reached, narrow the patterns and check diagnostics. [Recovery details and limits](docs/README.md#file-recovery) describe the discovery and history bounds.
 
 #### Cleaning and intentional re-import
 
