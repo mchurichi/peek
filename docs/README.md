@@ -144,7 +144,7 @@ WebSocket endpoint for real-time log streaming
 
 ## Performance
 
-No reproducible throughput, latency, resource-use or capacity benchmarks are published yet. Performance depends on the input format, hardware, storage, retention, query selectivity and concurrent ingestion. Do not treat prior informal figures as guarantees.
+Performance depends on the input format, hardware, storage, retention, query selectivity and concurrent ingestion. Use repeatable measurements for the intended workload; individual benchmark results are not throughput or capacity guarantees.
 
 - BadgerDB provides local compressed storage.
 - Both `/health` and `/stats` call `GetStats`, which scans and decodes stored log entries; these are not constant-time readiness probes. For measurement, use a lightweight listener check and separately measure query readiness and file-source activation.
@@ -152,7 +152,15 @@ No reproducible throughput, latency, resource-use or capacity benchmarks are pub
 
 ### Component benchmarks
 
-The experimental JSON routing benchmark and CLI comparison are opt-in; see [experiment #94](https://github.com/mchurichi/peek/issues/94). `mise exec -- go test -tags experiment094 -run '^$' -bench '^(BenchmarkParse|BenchmarkExperiment094)$' -benchmem ./internal/benchmark` runs the additional cases. The CLI harness is `python3 scripts/experiments/094-json-decode-ingest.py BASELINE_BINARY VARIANT_BINARY` (Linux, synthetic temporary DBs only). For the follow-up with A/A noise controls, interleaved A/B pairs, seeded variable payloads, synchronous stdin and batched file-follow/restart checks, use `python3 scripts/experiments/094-json-decode-controlled.py BASELINE_BINARY VARIANT_BINARY --db-root /path/to/scratch-disk` (Linux only; run on a quiet host with matching Go build flags). This reports process peak RSS, CPU, throughput and query latency separately, with fresh test DBs and no user data. The controlled harness waits for the exact active generation's committed byte offset and observed size in the immutable `/sources` snapshot, rather than scanning stored entries via `/health` while timed. Count, exact raw entries, nested fields and recovery verification run after the CPU/RSS sample. Neither #94 harness changes the standard CI benchmark set.
+Optional JSON parsing and ingestion comparison tools use deterministic synthetic data. Run from the repository root:
+
+```bash
+mise exec -- go test -tags experiment094 -run '^$' -bench '^(BenchmarkParse|BenchmarkExperiment094)$' -benchmem ./internal/benchmark
+python3 scripts/experiments/094-json-decode-ingest.py BASELINE_BINARY VARIANT_BINARY
+python3 scripts/experiments/094-json-decode-controlled.py BASELINE_BINARY VARIANT_BINARY --db-root /path/to/scratch-disk
+```
+
+The CLI comparison tools run on Linux with fresh temporary databases and no user data. Use matching Go build flags on a quiet host. The controlled harness uses A/A noise controls and interleaved A/B pairs, seeded payloads, synchronous stdin and batched file-follow/restart checks. It reports process peak RSS, CPU, throughput and query latency separately; timed ingestion waits for exact active-generation progress in the immutable `/sources` snapshot rather than scanning stored entries through `/health`. Count, raw entry, nested field and recovery verification run after CPU/RSS measurement. These optional tools are not standard CI timing gates.
 
 Run from the repository root with the pinned Go toolchain. The first command prints the four JSON manifests. The second checks fixture verification, timestamp ties and input boundaries. The last two run a short smoke check and Go's calibrated benchmarks.
 
@@ -171,15 +179,15 @@ Separate LF and CRLF tests count bytes before LF (including CR). At 64 KiB the d
 
 Read ns/op, B/op and allocs/op per named operation. Setup and fixture checks run outside the benchmark loop. Storage uses fresh temporary Badger databases with normal synchronous writes. Store cycles through 100 keys. CommitSource16 measures one 16-record transaction with a synthetic checkpoint. Both overwrite keys on repetition. Query searches 100 stored entries for one exact identifier. These are component costs only. They do not establish sustained ingestion rates, process memory, browser performance or capacity.
 
-The three standard `BenchmarkParserTrials` cases preserve the 512-record workload from [experiment #107](https://github.com/mchurichi/peek/pull/107) and [#108](https://github.com/mchurichi/peek/pull/108): JSON90 (461 JSON, 51 logfmt), Mixed (308 JSON, 153 logfmt, 51 text), and Text70 (52 JSON, 103 logfmt, 357 text). The unchanged deterministic corpus includes variable field cardinality, nested JSON, Unicode, timestamps, severities and payload widths. Each benchmark rotates through all records via the production ingestion pipeline and measures ns/op, B/op, allocs/op and MB/s based on mean bytes per record (without LF). The fixture unit test verifies repeatability, exact format distribution and decoded metadata/fields, independent of timing. Run only these cases with `mise exec -- go test -run '^$' -bench '^BenchmarkParserTrials$' -benchmem ./internal/benchmark`.
+The three standard `BenchmarkParserTrials` cases use a deterministic 512-record workload: JSON90 (461 JSON, 51 logfmt), Mixed (308 JSON, 153 logfmt, 51 text), and Text70 (52 JSON, 103 logfmt, 357 text). The corpus includes variable field cardinality, nested JSON, Unicode, timestamps, severities and payload widths. Each benchmark rotates through all records via the production ingestion pipeline and measures ns/op, B/op, allocs/op and MB/s based on mean bytes per record (without LF). The fixture unit test verifies repeatability, exact format distribution and decoded metadata/fields, independent of timing. Run only these cases with `mise exec -- go test -run '^$' -bench '^BenchmarkParserTrials$' -benchmem ./internal/benchmark`.
 
-The combined parser comparison [#113](https://github.com/mchurichi/peek/issues/113) uses the same 512-record component corpus and the standalone `python3 scripts/experiments/parser-trials.py` harness. For each revision, build matching CGO-disabled CLI and benchmark test binaries. Run `python3 scripts/experiments/parser-trials.py bench BASE_BENCH Combined:VARIANT_BENCH --aa 3 --ab 5 --iterations 50000`, then `python3 scripts/experiments/parser-trials.py cli BASE_PEEK Combined:VARIANT_PEEK --db-root /path/to/device-backed-scratch`. It verifies all ingested entries, IDs and file byte offsets, plus offline-append restart recovery after the timed ingestion; `adversarial` checks malformed, null, deep, long and partial records. See #113 for full commands and results. These process measurements remain opt-in; they are not CI thresholds.
+The parser comparison harness uses the same 512-record component corpus and the standalone `python3 scripts/experiments/parser-trials.py` harness. For each revision, build matching CGO-disabled CLI and benchmark test binaries. Run `python3 scripts/experiments/parser-trials.py bench BASE_BENCH Variant:VARIANT_BENCH --aa 3 --ab 5 --iterations 50000`, then `python3 scripts/experiments/parser-trials.py cli BASE_PEEK Variant:VARIANT_PEEK --db-root /path/to/device-backed-scratch`. It verifies all ingested entries, IDs and file byte offsets, plus offline-append restart recovery after the timed ingestion; `adversarial` checks malformed, null, deep, long and partial records. These process measurements remain opt-in; they are not CI thresholds.
 
 For comparisons use a quiet Linux amd64 host (suggested reference: four cores, 8 GiB RAM, local SSD). Record revision, Go version, CPU, GOMAXPROCS, resource limits, filesystem and cache conditions. Keep them fixed across repeated runs. Treat short smoke timings as execution checks only.
 
-### Browser log rendering experiments
+### Browser log rendering and benchmarks
 
-Issue #100 compares the original full-DOM rebuild, a viewport-only prototype and stable incremental rendering. The initial HTTP query and WebSocket snapshot remain capped at 100; the benchmark builds a larger live list by sending actual stdin events after the client subscribes. The incremental candidate keeps all main rows attached, reuses surviving nodes on appends, updates only affected pinned columns, creates detail fields on expansion and releases them on collapse. It preserves document search and keyboard focus/selection for surviving records; unlike viewport-only rendering it does not bound the main-row DOM size at arbitrarily large row counts. No new UI dependencies.
+The initial HTTP query and WebSocket snapshot in the browser are capped at 100 records. Subsequent live events accumulate in the displayed list. The UI reconciles stable row nodes by entry identity, creates detail fields on expansion and releases them on collapse, and updates only affected pinned columns. Main rows remain attached so document search, keyboard focus and selection work for surviving records. Main-row DOM size grows with the displayed record count. The browser benchmark sends actual stdin events after the client subscribes to exercise long sessions without altering query limits.
 
 Build the revisions separately with the same Go flags, install the existing Playwright test dependencies and Chromium, then run:
 
@@ -290,7 +298,7 @@ The [main GitHub ruleset](https://github.com/mchurichi/peek/rules/12946591) is a
 
 The check source is restricted to the GitHub Actions integration (ID 15368); a similarly named check from another integration cannot satisfy the rule. No minimum approving-review count is imposed for this personal repository. Deletion and non-fast-forward updates to main are prohibited. CodeQL and benchmark jobs are not required status contexts under this ruleset; continue to inspect their results and do not ignore genuine failures. Keep the named required check contexts stable or deliberately coordinate any workflow rename with the repository ruleset.
 
-Before starting new Peek implementation, bug fixes, CI or documentation changes, open or identify an issue with explicit acceptance criteria. Link the PR to the issue (e.g. `Closes #81`) and verify those criteria before merge. Review the documentation and agent instructions for every PR; update affected files in the same PR, or explicitly note why no documentation change is needed.
+Before starting new Peek implementation, bug fixes, CI or documentation changes, open or identify an issue with explicit acceptance criteria. Link the PR to its issue using GitHub's closing keywords and verify those criteria before merge. Review the documentation and agent instructions for every PR; update affected files in the same PR, or explicitly note why no documentation change is needed.
 
 ## Release Automation
 
