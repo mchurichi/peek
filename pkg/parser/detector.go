@@ -26,6 +26,14 @@ func NewDetector() *Detector {
 func (d *Detector) Parse(line string) (*storage.LogEntry, error) {
 	// Try each parser
 	for _, parser := range d.parsers {
+		// JSON Parse already validates the same object (or null) that CanParse
+		// probes. Reuse its result instead of decoding every JSON line twice.
+		if jsonParser, ok := parser.(*JSONParser); ok {
+			if entry, err := jsonParser.Parse(line); err == nil {
+				return entry, nil
+			}
+			continue
+		}
 		if parser.CanParse(line) {
 			return parser.Parse(line)
 		}
@@ -47,7 +55,11 @@ func (d *Detector) ParseWithFormat(line, format string) (*storage.LogEntry, erro
 
 	switch format {
 	case "json":
-		parser = NewJSONParser()
+		entry, err := NewJSONParser().Parse(line)
+		if err != nil {
+			return nil, fmt.Errorf("line does not match format %s", format)
+		}
+		return entry, nil
 	case "logfmt":
 		parser = NewLogfmtParser()
 	case "auto":
