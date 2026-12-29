@@ -152,6 +152,8 @@ No reproducible throughput, latency, resource-use or capacity benchmarks are pub
 
 ### Component benchmarks
 
+The experimental JSON routing benchmark and CLI comparison are opt-in; see [experiment #94](https://github.com/mchurichi/peek/issues/94). `mise exec -- go test -tags experiment094 -run '^$' -bench '^(BenchmarkParse|BenchmarkExperiment094)$' -benchmem ./internal/benchmark` runs the additional cases. The CLI harness is `python3 scripts/experiments/094-json-decode-ingest.py BASELINE_BINARY VARIANT_BINARY` (Linux, synthetic temporary DBs only). For the follow-up with A/A noise controls, interleaved A/B pairs, seeded variable payloads, synchronous stdin and batched file-follow/restart checks, use `python3 scripts/experiments/094-json-decode-controlled.py BASELINE_BINARY VARIANT_BINARY --db-root /path/to/scratch-disk` (Linux only; run on a quiet host with matching Go build flags). This reports process peak RSS, CPU, throughput and query latency separately, with fresh test DBs and no user data. Neither harness changes the standard CI benchmark set.
+
 Run from the repository root with the pinned Go toolchain. The first command prints the four JSON manifests. The second checks fixture verification, timestamp ties and input boundaries. The last two run a short smoke check and Go's calibrated benchmarks.
 
 ```bash
