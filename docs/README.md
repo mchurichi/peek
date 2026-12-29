@@ -307,3 +307,7 @@ Peek uses label-driven release automation in GitHub Actions:
 - Log export/download
 - TLS/HTTPS support
 - Additional log formats
+
+### Experimental stored log envelope
+
+This trial writes version-marked binary value envelopes for log keys (JSON for arbitrary field values), reads legacy JSON values, and leaves API JSON and keys/checkpoints unchanged. This is not an approved storage format migration: older binaries cannot read values emitted by the experiment. Only use scratch databases.
