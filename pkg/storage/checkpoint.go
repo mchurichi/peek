@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/dgraph-io/badger/v4"
 )
@@ -42,6 +43,21 @@ func (s *BadgerStorage) CommitSource(path string, previous, next []byte, entries
 	if len(next) == 0 {
 		return errors.New("empty source checkpoint")
 	}
+	// Reserve the entire encoded batch plus its opaque checkpoint before
+	// opening the transaction. Refusal never advances the durable cursor.
+	encoded := make([]encodedEntry, len(entries))
+	n := int64(len(followPrefix) + len(path) + len(next) + 64)
+	for i, entry := range entries {
+		e, err := encodeEntry(entry)
+		if err != nil {
+			return err
+		}
+		encoded[i] = e
+		n += e.bytes()
+	}
+	if err := s.reserveWrite(n); err != nil {
+		return err
+	}
 	err := s.db.Update(func(tx *badger.Txn) error {
 		state, err := readCheckpoint(tx, path)
 		if err != nil {
@@ -50,21 +66,31 @@ func (s *BadgerStorage) CommitSource(path string, previous, next []byte, entries
 		if !bytes.Equal(state, previous) {
 			return ErrStaleCheckpoint
 		}
-		for _, entry := range entries {
-			if err := putEntry(tx, entry); err != nil {
+		for _, entry := range encoded {
+			if err := tx.Set(entry.key, entry.value); err != nil {
 				return err
 			}
 		}
 		return tx.Set([]byte(followPrefix+path), next)
 	})
+	s.finishWrite(n, err == nil)
 	if err != nil {
 		return fmt.Errorf("commit source: %w", err)
 	}
-	s.afterCommit(len(entries))
 	return nil
 }
 
 func (s *BadgerStorage) ResetSource(path string) error {
+	s.maintenanceMu.Lock()
+	defer s.maintenanceMu.Unlock()
+	if err := s.sampleDisk(time.Now(), false); err != nil {
+		return err
+	}
+	budget := s.retention.deleteBudget
+	if err := s.reserveMaintenance(budget); err != nil {
+		return err
+	}
+	defer s.finishMaintenance(budget, true)
 	return s.db.Update(func(tx *badger.Txn) error {
 		key := []byte(followPrefix + path)
 		if _, err := tx.Get(key); err != nil {

@@ -104,6 +104,9 @@ func Load(path string) (*Config, error) {
 // ParseSize parses a size string like "1GB", "500MB" to bytes
 func ParseSize(sizeStr string) (int64, error) {
 	sizeStr = strings.ToUpper(strings.TrimSpace(sizeStr))
+	if sizeStr == "0" {
+		return 0, nil
+	}
 
 	var multiplier int64 = 1
 	var numStr string

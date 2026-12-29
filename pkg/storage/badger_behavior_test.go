@@ -127,13 +127,17 @@ func TestInternalRetentionHelpersAndCompactDatabase(t *testing.T) {
 	// CompactDatabase may report no rewrite depending on DB state; both are acceptable.
 	_ = s.CompactDatabase()
 
+	s.maintenanceMu.Lock()
 	s.retentionSize = 1
+	s.maintenanceMu.Unlock()
 	if err := s.enforceRetention(); err != nil {
 		t.Fatalf("enforceRetention(size) error = %v", err)
 	}
 
+	s.maintenanceMu.Lock()
 	s.retentionSize = 0
 	s.retentionDays = 1
+	s.maintenanceMu.Unlock()
 	if err := s.enforceRetention(); err != nil {
 		t.Fatalf("enforceRetention(days) error = %v", err)
 	}
@@ -188,8 +192,10 @@ func TestGetStatsTracksUnknownLevelAndExpandPath(t *testing.T) {
 
 func TestEnforceRetentionNoopWhenDisabled(t *testing.T) {
 	s := newBehaviorStorage(t)
+	s.maintenanceMu.Lock()
 	s.retentionDays = 0
 	s.retentionSize = 0
+	s.maintenanceMu.Unlock()
 	if err := s.enforceRetention(); err != nil {
 		t.Fatalf("enforceRetention() error = %v", err)
 	}

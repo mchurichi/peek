@@ -81,6 +81,102 @@ mise exec -- npx playwright test e2e/follow.spec.mjs
 
 The follower tests advance scheduler time deterministically and use real temporary files. The crash test exits a child process without cleanup on both sides of a Badger commit, then reopens the database. Permission tests skip when the test user can read a mode-000 file. Run native rotation tests on each target OS to exercise actual sharing and rename semantics.
 
+## Retention and physical disk budget
+
+Age uses event time and a calendar-day cutoff; size and age are independent.
+Maintenance is one serialized background worker, not a query or global
+storage lock. It scans at most 4,096 log keys per chunk and uses bounded
+256-key/64 KiB delete transactions. Numeric timestamps are compared explicitly
+(including negative and variable-width timestamps); the bounded oldest-key
+heap is built across resumable scan chunks. Each chunk uses a short snapshot;
+late out-of-order records inserted behind the scan cursor can be considered on
+the next pass, rather than holding a long transaction or starving maintenance
+under continuous writes. Only `log:` keys qualify, never
+`follow:v1:` or other metadata. A full age pass repeats approximately every
+five seconds; work yields between incomplete passes. There is no per-log disk
+walk. Badger compaction handles LSM reclamation; value-log GC is separately
+attempted periodically, distinguishes `ErrNoRewrite` (nothing eligible) from
+failures and backs off after errors. GC waits if the reserve plus the largest
+allocated value-log file (including older large segments) or platform rewrite
+budget cannot fit in available space after other pending writes. Bounded
+tombstone batches, manual cleanup, and checkpoint reset reserve their own
+free-space budget on the same ledger as intake. They are not blocked by the
+size watermark; insufficient free space defers cleanup until disk space is
+freed. Attempted maintenance allocations remain charged until the next disk
+sample. Cleanup/GC errors are logged and exposed
+through cached status.
+
+The physical check measures allocated bytes for all regular DB files (POSIX
+allocated blocks, Windows compressed/sparse size), not merely apparent
+file lengths or Badger's minute-scale LSM/value-log estimate. Actual disk
+usage includes the active WAL and engine metadata. A physical excess triggers
+oldest-first size trimming with the prior approximate 20% of excess buffer
+(capped at 10% of target). The bounded scan also estimates *live serialized log
+bytes*, and never repeatedly trims a viable live set below the size target
+just because stale WAL, deleted keys or simultaneous compaction still use
+space. Whole-record eviction can overshoot the estimate by one record. This
+is a floor for physical-triggered eviction, not a separate raw-byte cap.
+Estimated pending reclamation is credited to avoid repeated eviction for the
+same physical excess. Estimates are deliberately distinct from physical bytes;
+compression and Badger compaction mean neither predicts exact future usage.
+
+For enabled size limits, Badger memtables use target/4 clamped to 8–64 MiB,
+value logs target/4 clamped to 4–64 MiB, base level size target/2 clamped to
+2–10 MiB. Smaller tables route large records via Badger's usual value pointers
+and trigger L0 compaction sooner; there is no Peek format change. Admission
+high is target + headroom; headroom is max(16 MiB, two memtables + one value-log
+segment capped at 64 MiB). Resume low is high minus max(1 MiB, headroom/8).
+The free-space reserve is max(64 MiB, two memtables + two value-log segments
+capped at 64 MiB each) and remains enabled when size trimming is disabled.
+Windows/NTFS may allocate an entire mmap extent rather than sparse physical
+blocks: headroom and the reserve allow four configured memtable sizes plus four
+value-log segment sizes (active and next extents, each mapped at twice the
+configured length). Windows also caps new value-log segments at 64 MiB when
+size trimming is disabled; this changes only engine allocation, not eviction.
+Read current values from `/retention`. Directory measurement runs periodically
+and after byte thresholds, with a minimum 100 ms sampling interval. Writes
+reserve their already-encoded sizes plus framing slack against the last
+sample, pending transactions and commits since sampling; concurrent writes
+during a scan are counted conservatively. The guard is not a hard quota:
+external disk users, engine compaction and pre-existing data may exceed the
+watermark. A failed disk measurement fails admission closed. Before opening a writable
+store, Peek checks the free-space reserve as opening Badger can also allocate
+mapped extents. If the reserve cannot be measured or is already depleted, the
+command fails clearly before opening the database; free disk space and retry. Low filesystem space also prevents unsafe maintenance writes. Reclamation may
+remain pending until a WAL flush or future compaction; do not evict newer
+records indefinitely merely to force instantaneous disk targets.
+
+Pressure refuses a transaction before its durable checkpoint changes. The
+file scheduler retries from its existing checkpoint; stdin retains the same
+parsed entry and retries while backpressuring the upstream scanner, surfacing
+an uncommitted record on shutdown or terminal storage failure. Auto-cleanup
+never discards records silently as an admission mechanism. Explicit age/size
+eviction is intentional retention; old visible UI rows may persist until the
+next snapshot/query.
+
+Run synthetic retention churn and browser response comparisons on Linux:
+
+```bash
+python3 scripts/benchmarks/retention.py BASE_BINARY CANDIDATE_BINARY --db-root DEVICE_PATH
+python3 scripts/benchmarks/retention.py BASE_BINARY CANDIDATE_BINARY --db-root DEVICE_PATH --age-only
+mise exec -- node scripts/benchmarks/retention-browser.mjs BASE_BINARY CANDIDATE_BINARY DEVICE_PATH
+```
+
+Use matching compiler/build flags and a quiet device-backed volume, repeat
+A/A and alternating A/B pairs, record the corpus digest and actual runner.
+The churn fixture exceeds the budget repeatedly; it samples full directory
+allocation/apparent size, query p95, process CPU/RSS, ingestion and cold reopen,
+checks exact retained raw records and event-order suffix, and verifies file
+checkpoints and surviving IDs after restart. Retained dataset sizes may differ
+because retention is the change; query cost comparisons on different retained
+sets are not evidence of a faster query algorithm. The browser test uses a
+separate equal-data fixture, actual Chromium and CLI, the initial 100-row
+query cap, live updates, scroll/expand/search, aggregate browser-process RSS
+(shared pages can be counted repeatedly) and CPU ticks on Linux. Set
+`PEEK_CHROMIUM` to choose an existing matching Chromium executable; otherwise
+install with Playwright. Keep raw measurements in review evidence rather than
+developer documentation.
+
 ## API Endpoints
 
 ### GET /sources
@@ -97,8 +193,18 @@ Health check endpoint
 }
 ```
 
+### GET /retention
+
+Lightweight cached retention status, without a log scan. Includes configured
+target/age, physical and apparent bytes, sampled free bytes, admission
+high/resume/reserve, estimated live and pending-reclaim bytes, last sample
+time, pressure/reason and measurement/cleanup/GC errors. Browser polling
+uses this endpoint while visible.
+
 ### GET /stats
-Statistics endpoint
+Statistics endpoint; additionally includes the same `retention` snapshot.
+The original `db_size_mb` and `/health.db_size_bytes` remain Badger estimates
+for API compatibility (not sampled filesystem allocation).
 ```json
 {
   "total_logs": 12534,

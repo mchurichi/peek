@@ -76,6 +76,14 @@ These instructions follow [Effective Go](https://go.dev/doc/effective_go) and id
 - Use compile-time interface checks when there are no static conversions: `var _ Filter = (*FieldFilter)(nil)`
 - Don't export a type if it only exists to implement an interface — export the interface, return it from constructors
 
+## Storage maintenance
+
+- Keep physical disk samples and admission accounting separate from Badger's
+  cached size; do not walk the filesystem per record.
+- Serialize maintenance independently of query/write transactions. Use bounded
+  scan and delete batches, preserve checkpoint/metadata keys, and surface
+  errors/pressure without acknowledging refused commits.
+
 ## Concurrency
 
 - Prefer channels for coordination; use mutexes only for simple shared counters or state where channels are overkill
