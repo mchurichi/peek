@@ -5,11 +5,13 @@
  *
  * node e2e/benchmark-windowed.mjs baseline-bin variant-bin [rows=1000] [pairs=3]
  * optional CHROMIUM_BIN for an installed Chromium; PEEK_BENCH_SCREEN_DIR for PNGs.
+ * PEEK_BENCH_ORDER=AA1,AA2 or A,B / B,A runs a bounded pair only;
+ * PEEK_BENCH_REP labels separately locked pairs for aggregation.
  */
 import { chromium } from 'playwright';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, writeFile, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -69,7 +71,21 @@ function cpuDelta(after, before) {
   for (const id of before.keys()) if (!after.has(id)) exited++;
   return {browserCPUMs:round(ms), browserProcessesExited:exited};
 }
-async function snapshot(page, cdp) {
+async function browserPssMiB(browserSession) {
+  // Linux-only proportional memory; avoid summing shared pages as RSS.
+  if (process.platform !== 'linux') return null;
+  try {
+    const {processInfo} = await browserSession.send('SystemInfo.getProcessInfo');
+    const values = await Promise.all(processInfo.map(async p => {
+      const status=await readFile('/proc/'+p.id+'/smaps_rollup','utf8');
+      const match=status.match(/^Pss:\s+(\d+)\s+kB/m);
+      if (!match) throw new Error('Pss unavailable');
+      return Number(match[1]);
+    }));
+    return round(values.reduce((sum,v)=>sum+v,0)/1024);
+  } catch { return null; }
+}
+async function snapshot(page, cdp, browserSession) {
   await cdp.send('HeapProfiler.collectGarbage');
   const m = await metrics(cdp);
   return {...await page.evaluate(() => {
@@ -78,7 +94,8 @@ async function snapshot(page, cdp) {
     return {mountedRows: rows.length, elements: document.querySelectorAll('*').length,
       scrollHeight: container.scrollHeight, rowHeight: rows[0]?.querySelector('.col-time')?.getBoundingClientRect().height,
       atTail: container.scrollHeight - container.scrollTop - container.clientHeight < 5};
-  }), heapMiB: round(m.JSHeapUsedSize / 1048576), cdpNodes: m.Nodes};
+  }), heapMiB: round(m.JSHeapUsedSize / 1048576), cdpNodes: m.Nodes,
+    browserPssMiB: await browserPssMiB(browserSession)};
 }
 
 async function run(label, binary, rep) {
@@ -127,7 +144,7 @@ async function run(label, binary, rep) {
       const sorted = [...loads].sort((a,b)=>a-b);
       results.push({records:mark, loadMs:round(elapsed), batchP50Ms:sorted[Math.floor(sorted.length/2)],
         batchP95Ms:sorted[Math.ceil(sorted.length*0.95)-1], ...delta(after,startMetrics), ...cpuDelta(cpuAfter,cpuBefore),
-        ...await snapshot(page,cdp)});
+        ...await snapshot(page,cdp,browserSession)});
     }
     // Compare exact same scroll offsets relative to logical list height.
     await page.locator('.auto-scroll-checkbox').uncheck();
@@ -176,8 +193,16 @@ try {
     args:['--disable-gpu','--no-sandbox']});
   console.log(JSON.stringify({type:'environment', browser:browser.version(), count, pairs}));
   // Same-binary two-run A/A first; subsequent paired interleaving reverses order.
-  for (const [rep, order] of [[-1,[['AA1',base],['AA2',base]]],
-    ...Array.from({length:pairs},(_,i)=>[i,i%2===0 ? [['A',base],['B',variant]] : [['B',variant],['A',base]]])]) {
+  // A caller sharing a runner can release its measurement lock between pairs.
+  const selected = process.env.PEEK_BENCH_ORDER?.split(',');
+  const binaries = {AA1:base,AA2:base,A:base,B:variant};
+  if (selected && (!selected.length || selected.some(x=>!Object.hasOwn(binaries,x)))) {
+    throw new Error('PEEK_BENCH_ORDER accepts AA1,AA2,A,B');
+  }
+  const orders = selected ? [[Number(process.env.PEEK_BENCH_REP || '0'), selected.map(x=>[x,binaries[x]])]]
+    : [[-1,[['AA1',base],['AA2',base]]],
+      ...Array.from({length:pairs},(_,i)=>[i,i%2===0 ? [['A',base],['B',variant]] : [['B',variant],['A',base]]])];
+  for (const [rep, order] of orders) {
     for (const [label, binary] of order) {
       console.log(JSON.stringify(await run(label,binary,rep)));
     }
