@@ -18,32 +18,41 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-// SegmentStorage is a standalone experimental append-only log store. Each
+// SegmentStorage is a append-only log store. Each
 // compressed checksummed frame is one synchronous transaction: log records,
 // source progress, or a deletion. The key index refers to frame/record offsets;
 // decoded log values are not retained in memory. Compaction builds a new
 // generation, then commits its READY marker before retiring old generations.
 type SegmentStorage struct {
-	mu               sync.RWMutex
-	root, gen        string
-	genID            uint64
-	nextFile         uint64
-	active           *os.File
-	activeSize, size int64
-	frames           []segmentFrame
-	index            map[string]segmentRef
-	checkpoints      map[string][]byte
-	encoder          *zstd.Encoder
-	decoder          *zstd.Decoder
-	lock             *os.File
-	broken           error
-	closed           bool
-	targetBytes      int64
-	retentionSize    int64
-	retentionDays    int
-	writes           int
-	stop             chan struct{}
-	worker           sync.WaitGroup
+	mu                sync.RWMutex
+	root, gen         string
+	genID             uint64
+	nextFile          uint64
+	active            *os.File
+	activeSize, size  int64
+	frames            []segmentFrame
+	index             map[string]segmentRef
+	checkpoints       map[string][]byte
+	encoder           *zstd.Encoder
+	decoder           *zstd.Decoder
+	lock              *os.File
+	broken            error
+	closed            bool
+	targetBytes       int64
+	retentionSize     int64
+	retentionDays     int
+	writes            int
+	lastRetention     time.Time
+	retentionRetryAt  time.Time
+	retentionError    string
+	spaceProbe        func(string) (int64, error)
+	compactedSize     int64
+	reclaimPending    bool // deletion transaction still needs physical reclamation
+	decodeSlots       chan struct{}
+	generationCreated bool
+	compactHook       func(stage string) error // test-only injected lifecycle fault; nil in normal use
+	stop              chan struct{}
+	worker            sync.WaitGroup
 }
 
 type segmentRef struct {
@@ -53,13 +62,19 @@ type segmentRef struct {
 }
 
 const segmentLockName = "SEGMENTS_LOCK"
-const segmentReady = "PEEK-SEGMENTS-V1\n"
+const segmentReady = "PEEK-SEGMENTS-V2\n"
+const segmentStaging = "PEEK-STAGING-V2\n"
+const segmentStagingName = "STAGING"
 
 func NewSegmentStorage(cfg Config) (*SegmentStorage, error) {
 	return newSegmentStorage(cfg, segmentTargetBytes)
 }
 
 func newSegmentStorage(cfg Config, target int64) (*SegmentStorage, error) {
+	return newSegmentStorageWithProbe(cfg, target, segmentAvailableBytes)
+}
+
+func newSegmentStorageWithProbe(cfg Config, target int64, probe func(string) (int64, error)) (*SegmentStorage, error) {
 	if target < segmentHeaderSize {
 		return nil, errors.New("segment target too small")
 	}
@@ -71,7 +86,11 @@ func newSegmentStorage(cfg Config, target int64) (*SegmentStorage, error) {
 		return nil, err
 	}
 	// Reject a non-segment store before writing even the lock file.
-	if _, err := segmentGenerations(root); err != nil {
+	dirs, err := segmentGenerations(root)
+	if err != nil {
+		return nil, err
+	}
+	if err = requireReadyForData(dirs); err != nil {
 		return nil, err
 	}
 	lock, err := lockSegmentRoot(filepath.Join(root, segmentLockName))
@@ -79,7 +98,7 @@ func newSegmentStorage(cfg Config, target int64) (*SegmentStorage, error) {
 		return nil, fmt.Errorf("lock segment database: %w", err)
 	}
 	s := &SegmentStorage{root: root, lock: lock, targetBytes: target, retentionSize: cfg.RetentionSize, retentionDays: cfg.RetentionDays,
-		index: map[string]segmentRef{}, checkpoints: map[string][]byte{}, stop: make(chan struct{})}
+		index: map[string]segmentRef{}, checkpoints: map[string][]byte{}, stop: make(chan struct{}), decodeSlots: make(chan struct{}, 2), compactedSize: -1, spaceProbe: probe}
 	defer func() {
 		if err != nil {
 			s.closeResources()
@@ -89,7 +108,7 @@ func newSegmentStorage(cfg Config, target int64) (*SegmentStorage, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.decoder, err = zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(64<<20))
+	s.decoder, err = zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(64<<20), zstd.WithDecodeAllCapLimit(true))
 	if err != nil {
 		return nil, err
 	}
@@ -97,7 +116,16 @@ func newSegmentStorage(cfg Config, target int64) (*SegmentStorage, error) {
 		return nil, err
 	}
 	if err = s.enforceRetention(); err != nil {
-		return nil, err
+		// Insufficient room for a copy-on-compact rewrite is recoverable.
+		// Keep a verified, unbroken existing generation accessible so the
+		// user can inspect/clean it or free unrelated disk space. Any age
+		// tombstone already committed remains effective. Corruption and
+		// ambiguous writes/publication must still fail closed.
+		if !errors.Is(err, ErrSegmentSpacePressure) || s.broken != nil {
+			return nil, err
+		}
+		s.noteRetentionFailure(err)
+		err = nil
 	}
 	if cfg.RetentionSize > 0 || cfg.RetentionDays > 0 {
 		s.worker.Go(func() {
@@ -110,9 +138,7 @@ func newSegmentStorage(cfg Config, target int64) (*SegmentStorage, error) {
 				case <-t.C:
 					s.mu.Lock()
 					if !s.closed && s.broken == nil {
-						if err := s.enforceRetention(); err != nil {
-							log.Printf("segment retention: %v", err)
-						}
+						s.runRetention()
 					}
 					s.mu.Unlock()
 				}
@@ -123,9 +149,11 @@ func newSegmentStorage(cfg Config, target int64) (*SegmentStorage, error) {
 }
 
 type generationDir struct {
-	id    uint64
-	path  string
-	ready bool
+	id       uint64
+	path     string
+	ready    bool
+	retired  bool
+	nonempty bool
 }
 
 func numberName(prefix string, id uint64, suffix string) string {
@@ -143,12 +171,159 @@ func parseNumberName(name, prefix, suffix string) (uint64, bool) {
 	return n, err == nil && n > 0 && numberName(prefix, n, suffix) == name
 }
 
+// Recognize generation ownership before ever removing its contents. The
+// authoritative generation is replayed separately; unrecognized names,
+// symlinks, an invalid staging marker, and holes in segment numbering are
+// never silently removed, even in a supposedly retired generation.
+func inspectGeneration(path string, ready, retired bool) (bool, error) {
+	items, err := os.ReadDir(path)
+	if err != nil {
+		return false, err
+	}
+	var names []string
+	nonempty := false
+	stagingSeen, stagingExact := false, false
+	for _, item := range items {
+		name := item.Name()
+		if !item.Type().IsRegular() {
+			return false, fmt.Errorf("non-regular generation entry %s", name)
+		}
+		info, err := item.Info()
+		if err != nil {
+			return false, err
+		}
+		switch name {
+		case "READY":
+			if !ready {
+				return false, errors.New("generation READY changed during inventory")
+			}
+		case segmentStagingName:
+			if info.Size() > int64(len(segmentStaging)) {
+				return false, errors.New("invalid STAGING marker")
+			}
+			data, err := os.ReadFile(filepath.Join(path, name))
+			if err != nil {
+				return false, err
+			}
+			if !strings.HasPrefix(segmentStaging, string(data)) {
+				return false, errors.New("unrecognised STAGING marker")
+			}
+			stagingSeen, stagingExact = true, string(data) == segmentStaging
+		case "READY.tmp":
+			if (ready && !retired) || info.Size() > int64(len(segmentReady)) {
+				return false, errors.New("unexpected generation staging marker")
+			}
+			data, err := os.ReadFile(filepath.Join(path, name))
+			if err != nil {
+				return false, err
+			}
+			if !strings.HasPrefix(segmentReady, string(data)) {
+				return false, errors.New("unrecognised generation staging marker")
+			}
+		default:
+			if _, ok := parseNumberName(name, "seg-", ".dat"); !ok {
+				return false, fmt.Errorf("unknown generation entry %s", name)
+			}
+			names = append(names, name)
+			nonempty = nonempty || info.Size() > 0
+		}
+	}
+	if stagingSeen && !stagingExact && (ready || nonempty) {
+		return false, errors.New("incomplete STAGING marker with segment data")
+	}
+	// The absence of READY alone cannot prove a nonempty generation was
+	// abandoned; an acknowledged generation may have lost its marker.
+	if !ready && !retired && nonempty && !stagingExact {
+		return false, errors.New("nonempty generation missing READY and STAGING; data preserved")
+	}
+	sort.Strings(names)
+	for i, name := range names {
+		if id, _ := parseNumberName(name, "seg-", ".dat"); !retired && id != uint64(i)+1 {
+			return false, errors.New("missing segment file")
+		}
+		info, err := os.Stat(filepath.Join(path, name))
+		if err != nil {
+			return false, err
+		}
+		if !retired && info.Size() == 0 && i < len(names)-1 {
+			return false, errors.New("empty sealed segment")
+		}
+	}
+	if ready && !retired && len(names) == 0 {
+		return false, errors.New("ready generation has no segment files")
+	}
+	// A nonempty abandoned build is removable only if its exact names and
+	// frame envelopes establish ownership. This pass never truncates a file.
+	// It permits a recognized interrupted final frame, not arbitrary junk.
+	if (!ready || retired) && nonempty {
+		for i, name := range names {
+			if err := inspectStagedFrames(filepath.Join(path, name), retired || i == len(names)-1); err != nil {
+				return false, err
+			}
+		}
+	}
+	return nonempty, nil
+}
+
+func inspectStagedFrames(path string, last bool) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	size := info.Size()
+	for offset := int64(0); offset < size; {
+		if size-offset < segmentHeaderSize {
+			if !last {
+				return errors.New("torn staged sealed segment")
+			}
+			prefix := make([]byte, min(int64(8), size-offset))
+			if _, err = f.ReadAt(prefix, offset); err != nil {
+				return err
+			}
+			if !bytes.Equal(prefix, frameHeader(1, 1, 0)[:len(prefix)]) {
+				return errors.New("unrecognised staged frame prefix")
+			}
+			return nil
+		}
+		var h [segmentHeaderSize]byte
+		if _, err = f.ReadAt(h[:], offset); err != nil {
+			return err
+		}
+		n, _, checksum, err := parseFrameHeader(h[:])
+		if err != nil {
+			return err
+		}
+		end := offset + segmentHeaderSize + int64(n)
+		if end > size {
+			if !last {
+				return errors.New("torn staged sealed frame")
+			}
+			return nil
+		}
+		crc := crc32.New(segmentCRC)
+		if _, err = io.Copy(crc, io.NewSectionReader(f, offset+segmentHeaderSize, int64(n))); err != nil {
+			return err
+		}
+		if crc.Sum32() != checksum {
+			return errors.New("corrupt staged frame")
+		}
+		offset = end
+	}
+	return nil
+}
+
 func segmentGenerations(root string) ([]generationDir, error) {
 	dirs, err := os.ReadDir(root)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]generationDir, 0, len(dirs))
+	ids := make(map[uint64]bool)
 	for _, d := range dirs {
 		if d.Name() == segmentLockName {
 			if !d.Type().IsRegular() {
@@ -157,9 +332,15 @@ func segmentGenerations(root string) ([]generationDir, error) {
 			continue
 		}
 		id, ok := parseNumberName(d.Name(), "gen-", "")
-		if !ok || !d.IsDir() {
+		retired := false
+		if !ok {
+			id, ok = parseNumberName(d.Name(), "retired-", "")
+			retired = ok
+		}
+		if !ok || !d.IsDir() || ids[id] {
 			return nil, fmt.Errorf("not an empty or recognised segment store: %s", d.Name())
 		}
+		ids[id] = true
 		p := filepath.Join(root, d.Name())
 		markerPath := filepath.Join(p, "READY")
 		info, err := os.Lstat(markerPath)
@@ -178,7 +359,12 @@ func segmentGenerations(root string) ([]generationDir, error) {
 				return nil, fmt.Errorf("invalid READY marker in %s", p)
 			}
 		}
-		out = append(out, generationDir{id: id, path: p, ready: err == nil})
+		ready := err == nil
+		nonempty, err := inspectGeneration(p, ready, retired)
+		if err != nil {
+			return nil, fmt.Errorf("inspect generation %s: %w", d.Name(), err)
+		}
+		out = append(out, generationDir{id: id, path: p, ready: ready && !retired, retired: retired, nonempty: nonempty})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].id < out[j].id })
 	return out, nil
@@ -190,6 +376,15 @@ func (s *SegmentStorage) newGeneration(id uint64) error {
 	if err := os.Mkdir(s.gen, 0700); err != nil {
 		return err
 	}
+	s.generationCreated = true
+	// Before any nonempty segment can appear, durably establish that this
+	// directory is a staging generation, not an acknowledged lost-marker store.
+	if err := writeSegmentMarker(filepath.Join(s.gen, segmentStagingName), segmentStaging); err != nil {
+		return err
+	}
+	if err := syncSegmentDir(s.gen); err != nil {
+		return err
+	}
 	if err := syncSegmentDir(s.root); err != nil {
 		return err
 	}
@@ -197,30 +392,106 @@ func (s *SegmentStorage) newGeneration(id uint64) error {
 	return s.rotate()
 }
 
-// READY is written only after all new files are synced. A crash before rename
-// leaves an incomplete generation which is ignored on startup; after rename
-// the new generation already represents the entire committed logical store.
-func (s *SegmentStorage) markReady() error {
-	path := filepath.Join(s.gen, "READY.tmp")
+func writeSegmentMarker(path, value string) error {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
-	_, err = f.WriteString(segmentReady)
+	_, err = f.WriteString(value)
 	if err == nil {
 		err = f.Sync()
 	}
-	err = errors.Join(err, f.Close())
+	return errors.Join(err, f.Close())
+}
+
+func (s *SegmentStorage) finishStaging() error {
+	path := filepath.Join(s.gen, segmentStagingName)
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	if err = os.Rename(path, filepath.Join(s.gen, "READY")); err != nil {
+	if !info.Mode().IsRegular() || info.Size() != int64(len(segmentStaging)) {
+		return errors.New("invalid STAGING marker")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
 		return err
 	}
-	if err = syncSegmentDir(s.gen); err != nil {
+	if string(data) != segmentStaging {
+		return errors.New("unrecognised STAGING marker")
+	}
+	if err = os.Remove(path); err != nil {
+		return err
+	}
+	return syncSegmentDir(s.gen)
+}
+
+// READY publishes a complete synced generation. Removing STAGING after
+// publication (and syncing that directory) distinguishes a writable committed
+// generation from a genuinely abandoned build if READY later goes missing.
+func (s *SegmentStorage) markReady() error {
+	path := filepath.Join(s.gen, "READY.tmp")
+	if err := writeSegmentMarker(path, segmentReady); err != nil {
+		return err
+	}
+	if err := os.Rename(path, filepath.Join(s.gen, "READY")); err != nil {
+		return err
+	}
+	if err := syncSegmentDir(s.gen); err != nil {
+		return err
+	}
+	if err := syncSegmentDir(s.root); err != nil {
+		return err
+	}
+	return s.finishStaging()
+}
+
+// Rename before removing individual old files. If the process dies partway
+// through deletion, the retired name explicitly identifies non-authoritative
+// data, even when its marker or numbered files have already been removed.
+func (s *SegmentStorage) retireGeneration(d generationDir) error {
+	path := d.path
+	if !d.retired {
+		path = filepath.Join(s.root, numberName("retired-", d.id, ""))
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			if err != nil {
+				return err
+			}
+			return errors.New("retired generation path already exists")
+		}
+		if err := os.Rename(d.path, path); err != nil {
+			return err
+		}
+		if err := syncSegmentDir(s.root); err != nil {
+			return err
+		}
+		if s.compactHook != nil {
+			if err := s.compactHook("after-retire-rename"); err != nil {
+				return err
+			}
+		}
+	}
+	if err := os.RemoveAll(path); err != nil {
 		return err
 	}
 	return syncSegmentDir(s.root)
+}
+
+func requireReadyForData(dirs []generationDir) error {
+	for _, d := range dirs {
+		if d.ready {
+			return nil
+		}
+	}
+	for _, d := range dirs {
+		if d.nonempty {
+			return errors.New("no READY generation; nonempty segment data preserved for recovery")
+		}
+	}
+	return nil
 }
 
 func (s *SegmentStorage) openGeneration() error {
@@ -238,6 +509,11 @@ func (s *SegmentStorage) openGeneration() error {
 		}
 	}
 	if ready == nil {
+		// No published generation and nonempty data may mean a lost READY
+		// marker. Never replace or erase it with an empty database.
+		if err := requireReadyForData(dirs); err != nil {
+			return err
+		}
 		if maxID == ^uint64(0) {
 			return errors.New("generation ID exhausted")
 		}
@@ -252,12 +528,17 @@ func (s *SegmentStorage) openGeneration() error {
 		if err = s.replay(); err != nil {
 			return err
 		}
+		// If publication crashed between syncing READY and removing STAGING,
+		// verify the selected generation before enabling writable state.
+		if err = s.finishStaging(); err != nil {
+			return err
+		}
 	}
 	// The selected generation was opened and verified before cleaning up any
 	// older committed generation or abandoned incomplete compaction.
 	for _, d := range dirs {
 		if d.id != s.genID {
-			if err = os.RemoveAll(d.path); err != nil {
+			if err = s.retireGeneration(d); err != nil {
 				return fmt.Errorf("remove retired segment generation: %w", err)
 			}
 		}
@@ -297,7 +578,7 @@ func (s *SegmentStorage) replay() error {
 	}
 	var names []string
 	for _, f := range files {
-		if f.Name() == "READY" {
+		if f.Name() == "READY" || f.Name() == segmentStagingName {
 			if !f.Type().IsRegular() {
 				return errors.New("invalid READY")
 			}
@@ -358,6 +639,15 @@ func (s *SegmentStorage) replayFile(f *os.File, path string, last bool) (int64, 
 	}
 	for offset < size {
 		if size-offset < segmentHeaderSize {
+			// Only a recognizable partial final header is a torn append.
+			// Arbitrary extra bytes may be corruption: preserve and fail closed.
+			prefix := make([]byte, min(int64(8), size-offset))
+			if _, err = f.ReadAt(prefix, offset); err != nil {
+				return 0, err
+			}
+			if !bytes.Equal(prefix, frameHeader(1, 1, 0)[:len(prefix)]) {
+				return 0, errors.New("unrecognised torn frame prefix")
+			}
 			return truncate()
 		}
 		var h [segmentHeaderSize]byte
@@ -464,6 +754,7 @@ func (s *SegmentStorage) apply(tx segmentTxn, meta segmentFrame) {
 		if ref, ok := s.index[k]; ok {
 			s.frames[ref.frame].live--
 			delete(s.index, k)
+			s.reclaimPending = true
 		}
 	}
 	switch d.kind {
@@ -493,11 +784,35 @@ func (s *SegmentStorage) apply(tx segmentTxn, meta segmentFrame) {
 func (s *SegmentStorage) afterWrites(n int) {
 	before := s.writes
 	s.writes += n
-	if s.writes/1000 != before/1000 {
-		if err := s.enforceRetention(); err != nil {
-			log.Printf("segment retention: %v", err)
-		}
+	// Byte pressure prompts maintenance before the 1,000-write or periodic
+	// trigger; throttle early checks so a tight target does not compact on
+	// every write. The target remains soft, including compaction overlap.
+	urgent := s.retentionSize > 0 && len(s.index) > 0 && s.size > s.retentionSize && s.size-s.retentionSize > max(s.targetBytes, s.retentionSize/4) && time.Since(s.lastRetention) >= 100*time.Millisecond
+	if s.writes/1000 != before/1000 || urgent {
+		s.runRetention()
 	}
+}
+
+// Keep retention failure visible without repeatedly rebuilding or emitting
+// the same error on every ingestion under sustained pressure.
+func (s *SegmentStorage) runRetention() {
+	if time.Now().Before(s.retentionRetryAt) {
+		return
+	}
+	if err := s.enforceRetention(); err != nil {
+		s.noteRetentionFailure(err)
+		return
+	}
+	s.retentionError = ""
+	s.retentionRetryAt = time.Time{}
+}
+
+func (s *SegmentStorage) noteRetentionFailure(err error) {
+	if err.Error() != s.retentionError {
+		log.Printf("segment retention: %v", err)
+	}
+	s.retentionError = err.Error()
+	s.retentionRetryAt = time.Now().Add(5 * time.Second)
 }
 
 func (s *SegmentStorage) Store(e *LogEntry) error {
@@ -525,14 +840,6 @@ func (s *SegmentStorage) CommitSource(path string, previous, next []byte, entrie
 	if len(next) == 0 {
 		return errors.New("empty source checkpoint")
 	}
-	records := make([]segmentRecord, 0, len(entries))
-	for _, e := range entries {
-		r, err := makeSegmentRecord(e)
-		if err != nil {
-			return err
-		}
-		records = append(records, r)
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.available(); err != nil {
@@ -541,11 +848,19 @@ func (s *SegmentStorage) CommitSource(path string, previous, next []byte, entrie
 	if !bytes.Equal(s.checkpoints[path], previous) {
 		return ErrStaleCheckpoint
 	}
+	records := make([]segmentRecord, 0, len(entries))
+	for _, e := range entries {
+		r, err := makeSegmentRecord(e)
+		if err != nil {
+			return err
+		}
+		records = append(records, r)
+	}
 	tx := segmentTxn{records: records, checkpoints: []segmentCheckpoint{{path: path, state: next}}}
 	if err := s.append(tx); err != nil {
 		return err
 	}
-	s.afterWrites(len(entries))
+	s.afterWrites(max(1, len(entries)))
 	return nil
 }
 func (s *SegmentStorage) ResetSource(path string) error {
@@ -557,7 +872,11 @@ func (s *SegmentStorage) ResetSource(path string) error {
 	if _, ok := s.checkpoints[path]; !ok {
 		return fmt.Errorf("checkpoint not found for %q", path)
 	}
-	return s.append(segmentTxn{checkpoints: []segmentCheckpoint{{path: path}}})
+	if err := s.append(segmentTxn{checkpoints: []segmentCheckpoint{{path: path}}}); err != nil {
+		return err
+	}
+	s.afterWrites(1)
+	return nil
 }
 
 func (s *SegmentStorage) GetDBPath() string { return s.root }

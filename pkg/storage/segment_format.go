@@ -7,19 +7,29 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
-	"strconv"
 	"strings"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 )
 
 const (
-	segmentFrameMagic     = uint32(0x31475350) // PSG1
-	segmentHeaderSize     = 16
-	segmentMaxFrame       = 32 << 20
-	segmentMaxEncoded     = segmentMaxFrame + (1 << 20)
-	segmentTargetBytes    = 4 << 20 // rotate by compressed size; a single large txn is indivisible
-	segmentPayloadVersion = 1
+	segmentFrameMagic       = uint32(0x47455350) // PSEG
+	segmentHeaderSize       = 24
+	segmentFramingVersion   = 1
+	segmentCodecZstd        = 1
+	segmentMaxFrame         = 32 << 20
+	segmentMaxEncoded       = segmentMaxFrame + (1 << 20)
+	segmentTargetBytes      = 4 << 20 // rotate by compressed size; a single large txn is indivisible
+	segmentPayloadVersion   = 1
+	segmentRecordVersion    = 1
+	segmentRecordHeaderSize = 8
+	segmentMaxRecords       = 65536
+	segmentMaxExtensions    = 1 << 20
+	segmentLogType          = 1
+	// Values 2 and 3 are reserved for metrics and traces; this reader rejects them.
+	segmentCheckpointType = 16
+	segmentDeleteType     = 17
 )
 
 var segmentCRC = crc32.MakeTable(crc32.Castagnoli)
@@ -28,6 +38,7 @@ type segmentRecord struct {
 	key, level string
 	ts         int64
 	raw        []byte
+	extension  []byte // versioned optional log extensions, preserved on compaction
 }
 
 type segmentCheckpoint struct {
@@ -48,8 +59,22 @@ type segmentTxn struct {
 	delete      segmentDelete
 }
 
+// The fixed 16 hexadecimal digits are the signed nanoseconds biased into
+// unsigned order. Lexical comparison therefore orders every representable
+// timestamp correctly, including negative nanos and different digit counts.
+func segmentKeyPrefix(ts int64) string {
+	const hex = "0123456789abcdef"
+	var b [17]byte
+	n := uint64(ts) ^ (uint64(1) << 63)
+	for i := 15; i >= 0; i-- {
+		b[i] = hex[n&15]
+		n >>= 4
+	}
+	b[16] = ':'
+	return string(b[:])
+}
 func segmentLogKey(ts int64, id string) string {
-	return strconv.FormatInt(ts, 10) + ":" + id
+	return segmentKeyPrefix(ts) + id
 }
 
 func makeSegmentRecord(e *LogEntry) (segmentRecord, error) {
@@ -61,6 +86,9 @@ func makeSegmentRecord(e *LogEntry) (segmentRecord, error) {
 		return segmentRecord{}, err
 	}
 	ts := e.Timestamp.UnixNano()
+	if !time.Unix(0, ts).Equal(e.Timestamp) {
+		return segmentRecord{}, errors.New("log timestamp is outside signed 64-bit nanoseconds")
+	}
 	return segmentRecord{key: segmentLogKey(ts, e.ID), level: e.Level, ts: ts, raw: raw}, nil
 }
 
@@ -69,74 +97,140 @@ type payloadBuilder struct {
 	err  error
 }
 
+func (w *payloadBuilder) bound(n int) bool {
+	if w.err != nil {
+		return false
+	}
+	if n < 0 || n > segmentMaxFrame-len(w.data) {
+		w.err = errors.New("transaction exceeds frame bound")
+		return false
+	}
+	return true
+}
 func (w *payloadBuilder) byte(x byte) {
-	if w.err == nil {
+	if w.bound(1) {
 		w.data = append(w.data, x)
 	}
 }
-func (w *payloadBuilder) u32(x int) {
-	if w.err != nil {
-		return
+func (w *payloadBuilder) u16(x uint16) {
+	if w.bound(2) {
+		w.data = binary.LittleEndian.AppendUint16(w.data, x)
 	}
+}
+func (w *payloadBuilder) u32(x int) {
 	if x < 0 || x > segmentMaxFrame {
 		w.err = errors.New("transaction exceeds frame bound")
 		return
 	}
-	w.data = binary.LittleEndian.AppendUint32(w.data, uint32(x))
+	if w.bound(4) {
+		w.data = binary.LittleEndian.AppendUint32(w.data, uint32(x))
+	}
 }
 func (w *payloadBuilder) i64(x int64) {
-	if w.err == nil {
+	if w.bound(8) {
 		w.data = binary.LittleEndian.AppendUint64(w.data, uint64(x))
 	}
 }
 func (w *payloadBuilder) bytes(x []byte) {
 	w.u32(len(x))
-	if w.err != nil {
-		return
+	if w.bound(len(x)) {
+		w.data = append(w.data, x...)
 	}
-	if len(w.data) > segmentMaxFrame-len(x) {
-		w.err = errors.New("transaction exceeds frame bound")
-		return
-	}
-	w.data = append(w.data, x...)
 }
 func (w *payloadBuilder) str(x string) { w.bytes([]byte(x)) }
 
+// Each typed record is independently length-delimited. Unknown types, versions,
+// or flags fail closed because dropping them could lose data or progress.
+func (w *payloadBuilder) record(kind byte, body func()) {
+	start := len(w.data)
+	w.byte(kind)
+	w.byte(segmentRecordVersion)
+	w.u16(0)
+	w.u32(0)
+	body()
+	if w.err == nil {
+		binary.LittleEndian.PutUint32(w.data[start+4:start+8], uint32(len(w.data)-start-segmentRecordHeaderSize))
+	}
+}
+
+// Optional per-log additions have a tag (high bit signifies mandatory) and a
+// length-delimited value. Unknown optional tags are preserved as opaque bytes;
+// unknown mandatory tags fail closed. No other record is silently ignored.
+func validateLogExtensions(data []byte) error {
+	if len(data) > segmentMaxExtensions {
+		return errors.New("log extension exceeds bound")
+	}
+	for len(data) > 0 {
+		if len(data) < 6 {
+			return io.ErrUnexpectedEOF
+		}
+		tag := binary.LittleEndian.Uint16(data[:2])
+		n := binary.LittleEndian.Uint32(data[2:6])
+		if tag == 0 || tag&0x8000 != 0 {
+			return errors.New("unknown mandatory or invalid log extension")
+		}
+		data = data[6:]
+		if uint64(n) > uint64(len(data)) {
+			return io.ErrUnexpectedEOF
+		}
+		data = data[int(n):]
+	}
+	return nil
+}
 func encodeSegmentTxn(tx segmentTxn) ([]byte, error) {
 	w := payloadBuilder{}
+	count := len(tx.records) + len(tx.checkpoints)
+	if tx.delete.kind != 0 {
+		count++
+	}
+	if count == 0 || count > segmentMaxRecords {
+		return nil, errors.New("transaction record count outside bounds")
+	}
 	w.byte(segmentPayloadVersion)
-	w.u32(len(tx.records))
+	w.u32(count)
 	for _, r := range tx.records {
-		w.i64(r.ts)
-		w.str(r.key)
-		w.str(r.level)
-		w.bytes(r.raw)
-	}
-	w.u32(len(tx.checkpoints))
-	for _, c := range tx.checkpoints {
-		w.str(c.path)
-		w.bytes(c.state)
-	}
-	w.byte(tx.delete.kind)
-	switch tx.delete.kind {
-	case 0, 1:
-	case 2:
-		w.i64(tx.delete.cutoff)
-	case 3:
-		w.str(tx.delete.level)
-	case 4:
-		w.u32(len(tx.delete.keys))
-		for _, k := range tx.delete.keys {
-			w.str(k)
+		if err := validateLogExtensions(r.extension); err != nil {
+			return nil, err
 		}
-	default:
-		return nil, errors.New("invalid delete operation")
+		w.record(segmentLogType, func() {
+			w.i64(r.ts)
+			w.str(r.key)
+			w.str(r.level)
+			w.bytes(r.raw)
+			w.bytes(r.extension)
+		})
+	}
+	for _, c := range tx.checkpoints {
+		w.record(segmentCheckpointType, func() {
+			w.str(c.path)
+			w.bytes(c.state)
+		})
+	}
+	if tx.delete.kind != 0 {
+		w.record(segmentDeleteType, func() {
+			w.byte(tx.delete.kind)
+			switch tx.delete.kind {
+			case 1:
+			case 2:
+				w.i64(tx.delete.cutoff)
+			case 3:
+				w.str(tx.delete.level)
+			case 4:
+				if len(tx.delete.keys) > segmentMaxRecords {
+					w.err = errors.New("too many deletion keys")
+					return
+				}
+				w.u32(len(tx.delete.keys))
+				for _, k := range tx.delete.keys {
+					w.str(k)
+				}
+			default:
+				w.err = errors.New("invalid delete operation")
+			}
+		})
 	}
 	if w.err != nil {
 		return nil, w.err
-	}
-	if len(w.data) > segmentMaxFrame {
-		return nil, errors.New("transaction exceeds frame bound")
 	}
 	return w.data, nil
 }
@@ -191,62 +285,88 @@ func (r *payloadReader) str() string   { return string(r.bytes()) }
 func decodeSegmentTxn(data []byte) (segmentTxn, error) {
 	r := payloadReader{data: data}
 	var tx segmentTxn
-	if r.byte() != segmentPayloadVersion {
-		return tx, errors.New("unrecognised segment transaction version")
+	if len(data) > segmentMaxFrame || r.byte() != segmentPayloadVersion {
+		return tx, errors.New("unrecognised or oversized segment transaction")
 	}
 	n := r.u32()
-	if n > (len(data)-r.at)/20 {
-		return tx, errors.New("invalid record count")
+	if n <= 0 || n > segmentMaxRecords || n > (len(data)-r.at)/segmentRecordHeaderSize {
+		return tx, errors.New("invalid transaction record count")
 	}
-	tx.records = make([]segmentRecord, 0, n)
+	// Log, then checkpoint, then one deletion is the canonical operation
+	// order used by apply; reject out-of-order records rather than reordering.
+	var phase byte
 	for i := 0; i < n; i++ {
-		v := segmentRecord{ts: r.i64(), key: r.str(), level: r.str(), raw: r.bytes()}
+		kind := r.byte()
+		version := r.byte()
+		flags := r.take(2)
+		body := r.bytes()
 		if r.err != nil {
 			return tx, r.err
 		}
-		prefix := strconv.FormatInt(v.ts, 10) + ":"
-		if !strings.HasPrefix(v.key, prefix) || len(v.raw) == 0 {
-			return tx, errors.New("invalid indexed record")
+		if version != segmentRecordVersion || binary.LittleEndian.Uint16(flags) != 0 {
+			return tx, errors.New("unknown segment record version or flags")
 		}
-		tx.records = append(tx.records, v)
-	}
-	n = r.u32()
-	if n > (len(data)-r.at)/8 {
-		return tx, errors.New("invalid checkpoint count")
-	}
-	tx.checkpoints = make([]segmentCheckpoint, 0, n)
-	for i := 0; i < n; i++ {
-		p := r.str()
-		v := r.bytes()
-		if len(v) == 0 {
-			v = nil
+		if kind < phase || phase == segmentDeleteType {
+			return tx, errors.New("invalid segment record order")
 		}
-		tx.checkpoints = append(tx.checkpoints, segmentCheckpoint{path: p, state: v})
-	}
-	tx.delete.kind = r.byte()
-	switch tx.delete.kind {
-	case 0, 1:
-	case 2:
-		tx.delete.cutoff = r.i64()
-	case 3:
-		tx.delete.level = r.str()
-	case 4:
-		n = r.u32()
-		if n > (len(data)-r.at)/4 {
-			return tx, errors.New("invalid deletion count")
+		phase = kind
+		b := payloadReader{data: body}
+		switch kind {
+		case segmentLogType:
+			v := segmentRecord{ts: b.i64(), key: b.str(), level: b.str(), raw: b.bytes(), extension: b.bytes()}
+			if b.err != nil {
+				return tx, b.err
+			}
+			prefix := segmentKeyPrefix(v.ts)
+			if !strings.HasPrefix(v.key, prefix) || len(v.raw) == 0 {
+				return tx, errors.New("invalid indexed record")
+			}
+			if err := validateLogExtensions(v.extension); err != nil {
+				return tx, err
+			}
+			if tx.records == nil {
+				tx.records = make([]segmentRecord, 0, n)
+			}
+			tx.records = append(tx.records, v)
+		case segmentCheckpointType:
+			p := b.str()
+			v := b.bytes()
+			if len(v) == 0 {
+				v = nil
+			}
+			tx.checkpoints = append(tx.checkpoints, segmentCheckpoint{path: p, state: v})
+		case segmentDeleteType:
+			tx.delete.kind = b.byte()
+			switch tx.delete.kind {
+			case 1:
+			case 2:
+				tx.delete.cutoff = b.i64()
+			case 3:
+				tx.delete.level = b.str()
+			case 4:
+				k := b.u32()
+				if k > segmentMaxRecords || k > (len(body)-b.at)/4 {
+					return tx, errors.New("invalid deletion count")
+				}
+				tx.delete.keys = make([]string, 0, k)
+				for i := 0; i < k; i++ {
+					tx.delete.keys = append(tx.delete.keys, b.str())
+				}
+			default:
+				return tx, errors.New("invalid delete kind")
+			}
+		default:
+			return tx, fmt.Errorf("unknown segment record type %d", kind)
 		}
-		tx.delete.keys = make([]string, 0, n)
-		for i := 0; i < n; i++ {
-			tx.delete.keys = append(tx.delete.keys, r.str())
+		if b.err != nil {
+			return tx, b.err
 		}
-	default:
-		return tx, errors.New("invalid delete kind")
+		if b.at != len(body) {
+			return tx, errors.New("trailing typed record data")
+		}
 	}
-	if r.err != nil {
-		return tx, r.err
-	}
-	if r.at != len(data) {
-		return tx, errors.New("trailing transaction data")
+	if r.err != nil || r.at != len(data) {
+		return tx, errors.New("invalid or trailing transaction data")
 	}
 	return tx, nil
 }
@@ -260,12 +380,19 @@ type segmentFrame struct {
 	live         int
 }
 
+// Header layout little-endian: magic, framing version, codec ID,
+// reserved uint16 flags, encoded bytes, uncompressed bytes, CRC32C of
+// compressed payload, CRC32C of the first 20 header bytes. A valid header
+// is necessary before an incomplete payload can be recognised as a torn tail.
 func frameHeader(encoded, raw int, checksum uint32) []byte {
 	var h [segmentHeaderSize]byte
 	binary.LittleEndian.PutUint32(h[0:4], segmentFrameMagic)
-	binary.LittleEndian.PutUint32(h[4:8], uint32(encoded))
-	binary.LittleEndian.PutUint32(h[8:12], uint32(raw))
-	binary.LittleEndian.PutUint32(h[12:16], checksum)
+	h[4] = segmentFramingVersion
+	h[5] = segmentCodecZstd
+	binary.LittleEndian.PutUint32(h[8:12], uint32(encoded))
+	binary.LittleEndian.PutUint32(h[12:16], uint32(raw))
+	binary.LittleEndian.PutUint32(h[16:20], checksum)
+	binary.LittleEndian.PutUint32(h[20:24], crc32.Checksum(h[:20], segmentCRC))
 	return h[:]
 }
 
@@ -273,23 +400,40 @@ func parseFrameHeader(h []byte) (encoded, raw int, checksum uint32, err error) {
 	if len(h) != segmentHeaderSize || binary.LittleEndian.Uint32(h[:4]) != segmentFrameMagic {
 		return 0, 0, 0, errors.New("invalid frame header")
 	}
-	encoded = int(binary.LittleEndian.Uint32(h[4:8]))
-	raw = int(binary.LittleEndian.Uint32(h[8:12]))
-	checksum = binary.LittleEndian.Uint32(h[12:16])
+	if crc32.Checksum(h[:20], segmentCRC) != binary.LittleEndian.Uint32(h[20:24]) {
+		return 0, 0, 0, errors.New("frame header checksum mismatch")
+	}
+	if h[4] != segmentFramingVersion || h[5] != segmentCodecZstd || binary.LittleEndian.Uint16(h[6:8]) != 0 {
+		return 0, 0, 0, errors.New("unknown frame version, codec, or flags")
+	}
+	encoded = int(binary.LittleEndian.Uint32(h[8:12]))
+	raw = int(binary.LittleEndian.Uint32(h[12:16]))
+	checksum = binary.LittleEndian.Uint32(h[16:20])
 	if encoded <= 0 || encoded > segmentMaxEncoded || raw <= 0 || raw > segmentMaxFrame {
 		return 0, 0, 0, errors.New("frame size outside bounds")
 	}
 	return
 }
 
-// readFrame checks both the encoded bytes and the decoded length before
-// exposing records to callers. A checksum failure is never silently skipped.
+// Recheck the header and payload at every read; do not accept unknown formats,
+// mutable length metadata, oversized decoded payloads, or corrupted blocks.
 func readSegmentFrame(f *os.File, meta segmentFrame, dec *zstd.Decoder) (segmentTxn, error) {
 	var zero segmentTxn
-	encoded := make([]byte, meta.encoded)
-	if _, err := f.ReadAt(encoded, meta.offset+segmentHeaderSize); err != nil {
+	if meta.encoded <= 0 || meta.encoded > segmentMaxEncoded || meta.raw <= 0 || meta.raw > segmentMaxFrame {
+		return zero, errors.New("frame metadata outside bounds")
+	}
+	block := make([]byte, segmentHeaderSize+meta.encoded)
+	if _, err := f.ReadAt(block, meta.offset); err != nil {
 		return zero, err
 	}
+	n, raw, sum, err := parseFrameHeader(block[:segmentHeaderSize])
+	if err != nil {
+		return zero, err
+	}
+	if n != meta.encoded || raw != meta.raw || sum != meta.checksum {
+		return zero, errors.New("frame header changed since indexing")
+	}
+	encoded := block[segmentHeaderSize:]
 	if crc32.Checksum(encoded, segmentCRC) != meta.checksum {
 		return zero, errors.New("compressed frame checksum mismatch")
 	}

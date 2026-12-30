@@ -50,7 +50,7 @@ const logs = [
   { level: "WARN",  msg: "Falling back to cached secrets",             time: "2026-02-18T09:08:01Z", service: "auth-service",    region: "us-east-1" },
   { level: "INFO",  msg: "Batch job completed: 2,341 emails sent",     time: "2026-02-18T09:09:00Z", service: "notification-svc", region: "us-west-2" },
   { level: "INFO",  msg: "GET /healthz 200 1ms",                       time: "2026-02-18T09:09:30Z", service: "api-gateway",    region: "us-west-2" },
-  { level: "WARN",  msg: "Disk usage at 82%: /data/badger",            time: "2026-02-18T09:10:00Z", service: "storage-monitor",  region: "us-west-2" },
+  { level: "WARN",  msg: "Disk usage at 82%: /data/peek",            time: "2026-02-18T09:10:00Z", service: "storage-monitor",  region: "us-west-2" },
   { level: "INFO",  msg: "Compaction completed: reclaimed 1.2GB",      time: "2026-02-18T09:10:30Z", service: "storage-monitor",  region: "us-west-2" },
   { level: "ERROR", msg: "DNS resolution failed for analytics.internal",time: "2026-02-18T09:11:00Z", service: "analytics-svc",   region: "us-east-1" },
   { level: "INFO",  msg: "DELETE /api/v1/sessions/expired 200 340ms",  time: "2026-02-18T09:11:30Z", service: "api-gateway",    request_id: "req-700", region: "us-west-2" },

@@ -8,7 +8,7 @@ import (
 
 func TestResetSourceRequiresConfirmation(t *testing.T) {
 	cfg := storage.Config{DBPath: t.TempDir()}
-	db, err := storage.NewBadgerStorage(cfg)
+	db, err := storage.Open(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -26,7 +26,7 @@ func TestResetSourceRequiresConfirmation(t *testing.T) {
 	if err = runDbCommand(append(args, "--force")); err != nil {
 		t.Fatal(err)
 	}
-	db, err = storage.NewBadgerStorage(cfg)
+	db, err = storage.Open(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

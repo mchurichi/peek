@@ -80,19 +80,18 @@ These instructions follow [Effective Go](https://go.dev/doc/effective_go) and id
 
 - Prefer channels for coordination; use mutexes only for simple shared counters or state where channels are overkill
 - "Do not communicate by sharing memory; instead, share memory by communicating"
-- Use the existing `sync.RWMutex` for shared storage lifecycle and counters; use Badger transactions for atomic data updates.
+- Use the existing `sync.RWMutex` for shared storage lifecycle and counters; use synced frame transactions for atomic data updates.
 - Keep lock ownership explicit and consistent with existing storage lifecycle rules. Avoid holding locks over long scans when a safe database reference can be copied first.
 - WebSocket broadcast uses a channel-based worker, not direct writes from handlers
 - Use buffered channels as semaphores to limit concurrency
 - Launch goroutines only when the caller has a way to observe completion (channel, `sync.WaitGroup`, or context)
 
-## Storage (BadgerDB)
+## Storage (compressed segments)
 
-- Primary key format: `log:{timestamp_nano}:{id}` — time-range optimizations depend on this; do not change
-- `log:` values are JSON-serialized `LogEntry` structs; `follow:v1:<absolute path>` holds a versioned source snapshot. Never include checkpoint metadata in log scans, retention or ordinary cleaning.
+- Preserve timestamp and ID identity in the index, frame version/checksum validation and durable generation publication. Source snapshots are separate metadata; never include them in log scans, retention or ordinary cleaning.
 - File following must compare and commit the previous snapshot, accepted records and next byte boundary atomically in a synced transaction. Publish after commit; retry from durable progress on ambiguity. Preserve generation identity, explicit rejections and gap diagnostics. Do not infer progress from event timestamps or descriptor offsets. See `docs/README.md#file-recovery`.
-- Use `t.TempDir()` for BadgerDB paths in tests — automatic cleanup, no collisions
-- Run `db.RunValueLogGC(0.5)` after bulk deletes to reclaim disk space
+- Use `t.TempDir()` for storage paths in tests — automatic cleanup, no collisions
+- Reclamation must preserve checkpoints and publish a complete replacement generation before retiring the old one. No hidden migration or deletion of unrecognised data.
 
 ## Query Engine
 
@@ -118,7 +117,7 @@ These instructions follow [Effective Go](https://go.dev/doc/effective_go) and id
 
 - Doc comments on all exported types, functions, methods, and packages
 - Doc comments start with the name of the thing: `// Store saves a log entry`
-- Package comments: `// Package storage provides BadgerDB-backed log storage.`
+- Package comments: `// Package storage provides durable segmented log storage.`
 - Use line comments (`//`) for most comments; block comments (`/* */`) mainly for package docs
 - Document *why*, not *what*, unless the logic is non-obvious
 - Use `String() string` method to control `%v` / `Println` output for custom types

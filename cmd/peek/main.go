@@ -163,8 +163,8 @@ COLLECT OPTIONS:
     --no-follow            Ignore configured file inputs
     --all                  Show all historic logs alongside new ones (default: only current session)
     --config FILE          Path to config file (default: ~/.peek/config.toml)
-    --db-path PATH         Database path (default: ~/.peek/db)
-    --retention-size SIZE  Max storage (e.g., 1GB, 500MB)
+    --db-path PATH         Database path (default: ~/.peek/segments)
+    --retention-size SIZE  Storage size target (e.g., 1GB, 500MB)
     --retention-days DAYS  Max age of logs (e.g., 7, 30)
     --format FORMAT        auto | json | logfmt (default: auto)
     --port PORT            HTTP port for web UI (default: 8080)
@@ -172,7 +172,7 @@ COLLECT OPTIONS:
 
 STANDALONE OPTIONS:
     --config FILE      Path to config file (default: ~/.peek/config.toml)
-    --db-path PATH     Database path (default: ~/.peek/db)
+    --db-path PATH     Database path (default: ~/.peek/segments)
     --port PORT        HTTP port (default: 8080)
     --no-browser       Don't auto-open browser
 

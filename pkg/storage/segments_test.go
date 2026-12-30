@@ -228,17 +228,30 @@ func TestSegmentLockAndFormatBoundary(t *testing.T) {
 	}
 	s.Close()
 	other := t.TempDir()
-	badger, err := NewBadgerStorage(Config{DBPath: other})
-	if err != nil {
-		t.Fatal(err)
+	// Recognizable foreign-store files. Never invoke the old engine just
+	// to verify format refusal; reject without changing any legacy bytes.
+	legacy := map[string][]byte{"MANIFEST": []byte("foreign Badger manifest"), "000001.sst": []byte("foreign table contents")}
+	for name, data := range legacy {
+		if err := os.WriteFile(filepath.Join(other, name), data, 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	badger.Close()
 	if s, err := newSegmentStorage(Config{DBPath: other}, 500); err == nil {
 		s.Close()
 		t.Fatal("opened existing Badger directory")
 	}
-	if _, err = os.Stat(filepath.Join(other, segmentLockName)); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(other, segmentLockName)); !os.IsNotExist(err) {
 		t.Fatalf("format refusal mutated directory: %v", err)
+	}
+	files, err := os.ReadDir(other)
+	if err != nil || len(files) != len(legacy) {
+		t.Fatalf("foreign filenames changed: %v %v", files, err)
+	}
+	for name, want := range legacy {
+		got, err := os.ReadFile(filepath.Join(other, name))
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("foreign file %s changed: %v", name, err)
+		}
 	}
 }
 
@@ -263,7 +276,10 @@ func TestSegmentAbandonedCompactionAndRetention(t *testing.T) {
 	if err := os.Mkdir(abandoned, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(abandoned, "junk"), []byte("partially built"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(abandoned, segmentStagingName), []byte(segmentStaging), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(abandoned, numberName("seg-", 1, ".dat")), frameHeader(100, 200, 12345)[:8], 0600); err != nil {
 		t.Fatal(err)
 	}
 	s = openSegmentTest(t, root, 500)

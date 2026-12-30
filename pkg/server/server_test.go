@@ -16,17 +16,17 @@ import (
 	"github.com/mchurichi/peek/pkg/storage"
 )
 
-func newTestStorage(t *testing.T) *storage.BadgerStorage {
+func newTestStorage(t *testing.T) storage.Engine {
 	t.Helper()
-	db, err := storage.NewBadgerStorage(storage.Config{DBPath: t.TempDir(), RetentionSize: 1024 * 1024 * 100, RetentionDays: 7})
+	db, err := storage.Open(storage.Config{DBPath: t.TempDir(), RetentionSize: 1024 * 1024 * 100, RetentionDays: 7})
 	if err != nil {
-		t.Fatalf("NewBadgerStorage() error = %v", err)
+		t.Fatalf("Open() error = %v", err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
 	return db
 }
 
-func storeLog(t *testing.T, db *storage.BadgerStorage, id, level, msg string, ts time.Time, fields map[string]interface{}) {
+func storeLog(t *testing.T, db storage.Engine, id, level, msg string, ts time.Time, fields map[string]interface{}) {
 	t.Helper()
 	if err := db.Store(&storage.LogEntry{ID: id, Timestamp: ts, Level: level, Message: msg, Fields: fields, Raw: msg}); err != nil {
 		t.Fatalf("Store() error = %v", err)
@@ -301,9 +301,9 @@ func (w *failingWriter) WriteHeader(statusCode int) {}
 func (w *failingWriter) Write([]byte) (int, error)  { return 0, fmt.Errorf("write failed") }
 
 func TestHandlerErrorsWhenStorageUnavailable(t *testing.T) {
-	db, err := storage.NewBadgerStorage(storage.Config{DBPath: t.TempDir(), RetentionSize: 1024 * 1024 * 100, RetentionDays: 7})
+	db, err := storage.Open(storage.Config{DBPath: t.TempDir(), RetentionSize: 1024 * 1024 * 100, RetentionDays: 7})
 	if err != nil {
-		t.Fatalf("NewBadgerStorage() error = %v", err)
+		t.Fatalf("Open() error = %v", err)
 	}
 	s := NewServer(db, nil)
 	if err := db.Close(); err != nil {
@@ -349,9 +349,9 @@ func TestNewServerWithStartTimeAndVanJSWriteFailure(t *testing.T) {
 }
 
 func TestHandleWebSocketUpgradeFailureAndInitialResultsError(t *testing.T) {
-	db, err := storage.NewBadgerStorage(storage.Config{DBPath: t.TempDir(), RetentionSize: 1024 * 1024 * 100, RetentionDays: 7})
+	db, err := storage.Open(storage.Config{DBPath: t.TempDir(), RetentionSize: 1024 * 1024 * 100, RetentionDays: 7})
 	if err != nil {
-		t.Fatalf("NewBadgerStorage() error = %v", err)
+		t.Fatalf("Open() error = %v", err)
 	}
 	s := NewServer(db, nil)
 

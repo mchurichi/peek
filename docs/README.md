@@ -7,7 +7,7 @@ This folder contains deeper documentation for Peek.
 ```text
                     Peek (single Go process)
  stdin scanner ────┐
-                   ├── internal/ingest ── BadgerDB (~/.peek/db)
+                   ├── internal/ingest ── segment storage (~/.peek/segments)
  local files ──────┘       │                  ↕
  internal/follow           └──── post-commit publication
          │                                  │
@@ -24,7 +24,7 @@ Standalone mode without configured inputs browses the same database. Use `peek -
 
 ```text
 stdin scanner ──────────────────────┐
-local files → internal/follow ──────┴→ internal/ingest → Badger → WS /logs
+local files → internal/follow ──────┴→ internal/ingest → segments → WS /logs
                    │                       │
               GET /sources             pkg/parser
 ```
@@ -43,7 +43,7 @@ A concrete absolute path identifies one source in the selected database. A sourc
 
 The read cursor can run ahead of the committed position. Framing uses byte offsets and separate per-generation buffers. Only complete LF-delimited records advance the saved offset after initialization. Parsing strips the optional CR. Oversized input is discarded in bounded chunks up to LF. An initial EOF that ends mid-line sets a persisted skip flag. A retiring fragment stays behind its checkpoint and generates a diagnostic.
 
-`CommitSource` compares the exact previous snapshot inside a synced Badger update. The update stores all accepted records under the unchanged `log:{timestamp_nano}:{id}` keys and the next snapshot, including any explicit rejections. Rotation installs the replacement and the old generation states together. A failed or ambiguous commit forces a reload before retry. There is no separate checkpoint flush. Never use event timestamps, message equality, a file descriptor position or WebSocket acknowledgements to infer progress.
+`CommitSource` compares the exact previous snapshot under the storage lifecycle lock. One checksummed, compressed frame stores all accepted records and the next snapshot before being synchronously committed, including any explicit rejections. Rotation installs the replacement and the old generation states together. A failed or ambiguous commit forces a reload before retry. There is no separate checkpoint flush. Never use event timestamps, message equality, a file descriptor position or WebSocket acknowledgements to infer progress.
 
 | Crash point | Restart result, assuming unchanged readable bytes |
 |---|---|
@@ -79,7 +79,23 @@ mise exec -- go vet ./...
 mise exec -- npx playwright test e2e/follow.spec.mjs
 ```
 
-The follower tests advance scheduler time deterministically and use real temporary files. The crash test exits a child process without cleanup on both sides of a Badger commit, then reopens the database. Permission tests skip when the test user can read a mode-000 file. Run native rotation tests on each target OS to exercise actual sharing and rename semantics.
+The follower tests advance scheduler time deterministically and use real temporary files. The crash test exits a child process without cleanup on both sides of a durable segment commit, then reopens the database. Permission tests skip when the test user can read a mode-000 file. Run native rotation tests on each target OS to exercise actual sharing and rename semantics.
+
+## Storage
+
+The standard build opens the segment engine via `storage.Open`. Its default directory is `~/.peek/segments`. Explicit config paths are not silently changed. A non-empty unrecognised store is rejected before writing its lock or creating a new generation. The legacy default directory (`~/.peek/db`) is untouched; no automatic migration or data deletion is performed.
+
+Each frame represents a synchronous transaction of log records, source progress or deletions. Recovery checks frame boundaries, checksums and transaction contents; an incomplete final append is not a committed transaction. The live index refers to frame and record locations, and source snapshots are kept separately from log records. Compaction publishes a complete new generation durably before retiring the old generation; readers do not observe a partial replacement. Retention uses event-time age and a storage size target. Compaction reads back newly synced frames and checks record and checkpoint identity before publishing; it conservatively checks free space for another logical generation plus modest headroom. It can temporarily require space for both generations; this is not a hard filesystem quota or resource reservation. Space pressure may delay physical reclamation; logically expired entries stay expired, and a valid store can be inspected even when compaction lacks room. Sizing and capacity depend on the workload, filesystem and available space.
+
+### On-disk format and compatibility
+
+The store is a dedicated directory with an exclusive lock, numbered generation directories, a committed `READY` marker, and numbered append-only segment files. Marker `PEEK-SEGMENTS-V2` identifies the storage family; incompatible/unknown markers or foreign directory contents fail closed. Each generation has a synced `STAGING` marker before writing frames, then a synced `READY` marker after full frame verification. The staging marker is removed and its directory synced before writes are acknowledged. A missing READY without an exact staging marker on a nonempty generation fails closed even if an older committed generation remains. Startup selects and verifies the newest committed generation and refuses to fall back on corruption. Older generations are renamed to numbered `retired-` directories before removing files, so an interrupted deletion cannot accidentally masquerade as a corrupt authoritative generation. Directory metadata is synced on supported Unix filesystems; Windows syncs file data but directory flush/power-loss semantics are not guaranteed by these tests.
+
+Each little-endian block has a 24-byte header: `PSEG` magic, framing version, codec ID, reserved 16-bit flags, compressed length, decoded length, CRC32C of compressed bytes, then CRC32C of the first 20 header bytes. Current framing version and zstd codec ID are both 1. Limits are 32 MiB decoded and 33 MiB compressed per indivisible transaction; target segment rotation is 4 MiB compressed. A complete valid header is required before an interrupted payload may be treated as a torn final append. Unknown versions, codecs, flags, oversized lengths, invalid checksums and corrupted sealed blocks fail closed.
+
+A block decodes into a transaction version and bounded record count (maximum 65,536), followed by typed envelopes: one-byte type, one-byte schema version, reserved 16-bit flags and 32-bit body length. Version 1 defines log (type 1), source checkpoint (16), and deletion (17). Types 2 and 3 are reserved for separate future metric and trace records, not currently supported. A log body holds signed nanoseconds, stable key (16-digit biased signed-nanosecond hex + ID), level, complete JSON log and an optional extension area. Unknown optional extension TLVs (nonzero 15-bit tag + 32-bit length + bytes, total ≤1 MiB) are preserved through compaction; required/unknown critical extensions, unknown record kinds or versions and malformed lengths fail closed. Control records are distinct from logs and cannot be accidentally interpreted as searchable records. The format uses signed 64-bit nanosecond timestamps (approximately 1678–2262); out-of-range records are rejected instead of wrapping. CRC32C detects accidental corruption, not malicious forgery.
+
+The in-memory live index is proportional to surviving records and is rebuilt on open. Full text/field query scans decompress candidate frames, and historical range scans use indexed time bounds; neither is a full-text database index. Queries and compaction coordinate with ingestion, so long-running scans may delay writes. No database conversion is performed. Always use an isolated path when comparing builds of different store formats.
 
 ## API Endpoints
 
@@ -146,8 +162,8 @@ WebSocket endpoint for real-time log streaming
 
 Performance depends on the input format, hardware, storage, retention, query selectivity and concurrent ingestion. Use repeatable measurements for the intended workload; individual benchmark results are not throughput or capacity guarantees.
 
-- BadgerDB provides local compressed storage.
-- Both `/health` and `/stats` call `GetStats`, which scans and decodes stored log entries; these are not constant-time readiness probes. For measurement, use a lightweight listener check and separately measure query readiness and file-source activation.
+- Storage uses checksummed, compressed append-only transaction frames with an in-memory record index.
+- Both `/health` and `/stats` call `GetStats`, which enumerates the live record index; these are not constant-time readiness probes. For measurement, use a lightweight listener check and separately measure query readiness and file-source activation.
 - Measure release archive and executable sizes from the relevant build rather than assuming a fixed size.
 
 ### Component benchmarks
@@ -177,7 +193,7 @@ Each manifest records the profile, origin, record and byte counts, SHA-256, line
 
 Separate LF and CRLF tests count bytes before LF (including CR). At 64 KiB the default stdin scanner stops with an error. File following accepts 256 KiB, rejects larger completed lines, advances the checkpoint and continues.
 
-Read ns/op, B/op and allocs/op per named operation. Setup and fixture checks run outside the benchmark loop. Storage uses fresh temporary Badger databases with normal synchronous writes. Store cycles through 100 keys. CommitSource16 measures one 16-record transaction with a synthetic checkpoint. Both overwrite keys on repetition. Query searches 100 stored entries for one exact identifier. These are component costs only. They do not establish sustained ingestion rates, process memory, browser performance or capacity.
+Read ns/op, B/op and allocs/op per named operation. Setup and fixture checks run outside the benchmark loop. Storage uses fresh temporary segment stores with normal synchronous writes. Store cycles through 100 keys. CommitSource16 measures one 16-record transaction with a synthetic checkpoint. Both overwrite keys on repetition. Query searches 100 stored entries for one exact identifier. These are component costs only. They do not establish sustained ingestion rates, process memory, browser performance or capacity.
 
 The three standard `BenchmarkParserTrials` cases use a deterministic 512-record workload: JSON90 (461 JSON, 51 logfmt), Mixed (308 JSON, 153 logfmt, 51 text), and Text70 (52 JSON, 103 logfmt, 357 text). The corpus includes variable field cardinality, nested JSON, Unicode, timestamps, severities and payload widths. Each benchmark rotates through all records via the production ingestion pipeline and measures ns/op, B/op, allocs/op and MB/s based on mean bytes per record (without LF). The fixture unit test verifies repeatability, exact format distribution and decoded metadata/fields, independent of timing. Run only these cases with `mise exec -- go test -run '^$' -bench '^BenchmarkParserTrials$' -benchmem ./internal/benchmark`.
 
@@ -187,15 +203,21 @@ For comparisons use a quiet Linux amd64 host (suggested reference: four cores, 8
 
 ### Durable CLI storage comparison
 
-On Linux, build matching stripped CLI binaries with the same Go toolchain and `CGO_ENABLED=0 go build -trimpath -ldflags="-s -w"`. The segmented-storage development build uses `-tags peeksegments`, supports only an isolated new data directory, and must never be pointed at an existing Badger database.
+On Linux, build matching stripped CLI binaries with the same Go toolchain and `CGO_ENABLED=0 go build -trimpath -ldflags="-s -w"`. Each run uses a fresh isolated temporary storage directory; do not point the harness at a real store.
 
 ```sh
-python3 scripts/experiments/segments.py /path/to/baseline/peek --variant /path/to/candidate/peek --aa 1 --ab 3 --root /path/to/device-backed-scratch
+python3 scripts/benchmarks/storage.py /path/to/baseline/peek --variant /path/to/candidate/peek --aa 1 --ab 3 --root /path/to/device-backed-scratch
 ```
 
 The harness uses deterministic synthetic JSON, logfmt and text fixtures, fresh directories per arm, identical synchronous writes, two Go CPUs and disabled automatic retention. It measures process CPU, ingestion time, Linux peak RSS, live notification latency, allocated and logical disk bytes, exact and bounded time-range queries, and restart latency. Every sample checks entries, field values, ordering, IDs and checkpoints; file-mode samples additionally verify live appends, process kill and offline rotation. The structured-file workload verifies explicitly deleted records and survivors. Seven query samples are reported individually, with the nearest-rank 95th percentile (the maximum of seven). Compare same-run A/B pairs and check A/A spread; do not interpret these process metrics as capacity guarantees or automatic-retention benchmarks.
 
-For repeated explicit age-pruning with equal retained records, use `python3 scripts/experiments/segment-churn.py BASELINE CANDIDATE --pairs 2 --cycles 4 --root /path/to/device-backed-scratch`. Each cycle appends 4,000 historical and 1,000 current records to the same durable file source, removes historical entries using the real CLI, and verifies all retained IDs, offsets and fields after reopening. This does not measure unequal automatic size budgets.
+For repeated explicit age-pruning with equal retained records, use `python3 scripts/benchmarks/storage-churn.py BASELINE CANDIDATE --pairs 2 --cycles 4 --root /path/to/device-backed-scratch`. Each cycle appends 4,000 historical and 1,000 current records to the same durable file source, removes historical entries using the real CLI, and verifies all retained IDs, offsets and fields after reopening. This does not measure unequal automatic size budgets.
+
+For a million-record deterministic mixed-format corpus and an additional concurrent append, use the Linux-only bounded oracle:
+```sh
+python3 scripts/benchmarks/storage-large.py --baseline BASELINE --candidate CANDIDATE --records 1000000 --append-records 10000 --oracle-batch 5000 --repeats 3 --aa 1 --out /path/to/device-backed-scratch
+```
+The harness streams generated input, verifies every returned log and unique ID with a bounded temporary scratch index, byte offsets, query ordering and initial/restart identity digests, and measures ingestion, allocated disk and RSS, full/selected query samples, concurrent bounded reads, actual HTTP/WS entry point visibility and restart. Browser DOM rendering is covered separately by Playwright. The oracle and fixture generation are outside timed ingestion; ample scratch disk is required.
 
 ### Browser log rendering and benchmarks
 
@@ -240,7 +262,7 @@ The job checks that the scratch mount has a device source. Physical storage, cac
 - Default install directory: `~/.local/bin`.
 - System install: `--system` targets `/usr/local/bin` (uses `sudo` when needed).
 - `uninstall` command removes the installed binary.
-- Optional `--purge` removes all `~/.peek` data and config after confirmation.
+- Optional `--purge` removes only a recognised default `~/.peek/segments` directory and `~/.peek/config.toml` after confirmation; legacy `~/.peek/db`, unrecognised default stores, custom paths and unrelated files are left alone. Purge requires an exact current-version READY marker and exclusive access to the segment lock via Linux `flock`; it refuses an active store or unavailable lock tooling.
 - Use `--purge --force` for non-interactive purge automation.
 
 The installer depends on GoReleaser archive naming and checksums:

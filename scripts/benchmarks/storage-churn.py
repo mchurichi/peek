@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import time
 
-spec=importlib.util.spec_from_file_location('segments',Path(__file__).with_name('segments.py'))
+spec=importlib.util.spec_from_file_location('storage_benchmark',Path(__file__).with_name('storage.py'))
 m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 
 def run(binary,root,cycles):

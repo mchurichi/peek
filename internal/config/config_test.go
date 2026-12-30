@@ -20,8 +20,12 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.Storage.RetentionDays != 7 {
 		t.Errorf("DefaultConfig() Storage.RetentionDays = %v, want 7", cfg.Storage.RetentionDays)
 	}
-	if cfg.Storage.DBPath == "" {
-		t.Error("DefaultConfig() Storage.DBPath is empty")
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(home, ".peek", "segments"); cfg.Storage.DBPath != want {
+		t.Errorf("DefaultConfig() Storage.DBPath = %q, want %q", cfg.Storage.DBPath, want)
 	}
 
 	// Check server defaults
