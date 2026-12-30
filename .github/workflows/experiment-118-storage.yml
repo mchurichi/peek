@@ -1,0 +1,113 @@
+name: "Experiment #118: review follow-up storage comparisons"
+on:
+  push:
+    branches: ['experiment/118-compressed-segments']
+    paths: ['.github/workflows/experiment-118-storage.yml']
+permissions:
+  contents: read
+env:
+  CGO_ENABLED: '0'
+  GOTOOLCHAIN: local
+jobs:
+  paired:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Build exact released and hardened CLIs
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p results-storage
+          git worktree add --detach "$RUNNER_TEMP/base" 7315525993d63783b192778af48672aeb6d9c729
+          git worktree add --detach "$RUNNER_TEMP/candidate" 5f9419245fdbd063af62c61bba72efc9e0a01aee
+          (cd "$RUNNER_TEMP/base" && go build -trimpath -ldflags='-s -w' -o "$RUNNER_TEMP/peek-baseline" ./cmd/peek)
+          (cd "$RUNNER_TEMP/candidate" && go build -trimpath -ldflags='-s -w' -o "$RUNNER_TEMP/peek-candidate" ./cmd/peek)
+          { echo baseline=7315525993d63783b192778af48672aeb6d9c729; echo candidate=5f9419245fdbd063af62c61bba72efc9e0a01aee; go version; lscpu; free -m; df -T "$RUNNER_TEMP"; sha256sum "$RUNNER_TEMP/peek-baseline" "$RUNNER_TEMP/peek-candidate"; } > results-storage/environment.txt
+      - name: Paired ingestion, query, crash and deletion measurements
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/benchmarks/storage.py "$RUNNER_TEMP/peek-baseline" --variant "$RUNNER_TEMP/peek-candidate" --suite follow-structured --scale .01 --aa 0 --ab 1 --root "$RUNNER_TEMP" | tee results-storage/smoke.jsonl
+          python3 scripts/benchmarks/storage.py "$RUNNER_TEMP/peek-baseline" --variant "$RUNNER_TEMP/peek-candidate" --aa 1 --ab 3 --root "$RUNNER_TEMP" | tee results-storage/paired.jsonl
+          python3 scripts/benchmarks/storage-churn.py "$RUNNER_TEMP/peek-baseline" "$RUNNER_TEMP/peek-candidate" --cycles 4 --pairs 2 --root "$RUNNER_TEMP" | tee results-storage/churn.jsonl
+      - name: Save measurements
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: reviewed-storage-paired
+          path: results-storage/
+          retention-days: 30
+  million:
+    strategy:
+      fail-fast: false
+      matrix:
+        first: ['A','B']
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Build exact released and hardened CLIs
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p results-large
+          git worktree add --detach "$RUNNER_TEMP/base" 7315525993d63783b192778af48672aeb6d9c729
+          git worktree add --detach "$RUNNER_TEMP/candidate" 5f9419245fdbd063af62c61bba72efc9e0a01aee
+          (cd "$RUNNER_TEMP/base" && go build -trimpath -ldflags='-s -w' -o "$RUNNER_TEMP/peek-baseline" ./cmd/peek)
+          (cd "$RUNNER_TEMP/candidate" && go build -trimpath -ldflags='-s -w' -o "$RUNNER_TEMP/peek-candidate" ./cmd/peek)
+          { echo baseline=7315525993d63783b192778af48672aeb6d9c729; echo candidate=5f9419245fdbd063af62c61bba72efc9e0a01aee; go version; lscpu; free -m; df -T "$RUNNER_TEMP"; sha256sum "$RUNNER_TEMP/peek-baseline" "$RUNNER_TEMP/peek-candidate"; } > results-large/environment.txt
+      - name: Smoke and million-record paired verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/benchmarks/storage-large.py --baseline "$RUNNER_TEMP/peek-baseline" --candidate "$RUNNER_TEMP/peek-candidate" --smoke --out "$RUNNER_TEMP" | tee results-large/smoke.jsonl
+          python3 scripts/benchmarks/storage-large.py --baseline "$RUNNER_TEMP/peek-baseline" --candidate "$RUNNER_TEMP/peek-candidate" --records 1000000 --append-records 10000 --oracle-batch 10000 --query-samples 3 --repeats 1 --first-arm ${{ matrix.first }} --timeout 600 --out "$RUNNER_TEMP" | tee results-large/million.jsonl
+      - name: Save measurements
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: reviewed-storage-million-${{ matrix.first }}
+          path: results-large/
+          retention-days: 30
+  portable:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Fuzz bounded typed record decoding
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test ./pkg/storage -run '^$' -fuzz '^FuzzSegmentTypedRecordDecoder$' -fuzztime=12s -parallel 2
+      - name: Cross-build release targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          for os in linux darwin windows; do
+            for arch in amd64 arm64; do
+              GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags='-s -w' -o "$RUNNER_TEMP/peek-$os-$arch" ./cmd/peek
+              wc -c "$RUNNER_TEMP/peek-$os-$arch"
+            done
+          done
+      - name: Save fuzz counterexamples if present
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: segment-fuzz-counterexamples
+          path: pkg/storage/testdata/fuzz/
+          if-no-files-found: ignore
+          retention-days: 30
