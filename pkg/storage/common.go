@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 )
 
 // ErrStaleCheckpoint is returned when a source snapshot no longer matches.
@@ -84,4 +85,13 @@ func topN(counts map[string]int, n int) []string {
 		result = append(result, item.key)
 	}
 	return result
+}
+
+// ValidateTimestamp rejects a timestamp that would wrap the store's signed
+// 64-bit nanosecond key. Ingestion calls this before committing file progress.
+func ValidateTimestamp(t time.Time) error {
+	if !time.Unix(0, t.UnixNano()).Equal(t) {
+		return errors.New("log timestamp is outside signed 64-bit nanoseconds")
+	}
+	return nil
 }

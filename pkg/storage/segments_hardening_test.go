@@ -715,7 +715,7 @@ func TestSegmentCompactionFrameReadbackRejectsMismatchAndCorruption(t *testing.T
 func TestSegmentStartupSpacePressureKeepsVerifiedStoreAvailable(t *testing.T) {
 	root := t.TempDir()
 	want, oldID := seedCompactionFixture(t, root)
-	low := func(string) (int64, error) { return 0, nil }
+	low := func(string) (int64, error) { return 2 << 20, nil }
 	s, err := newSegmentStorageWithProbe(Config{DBPath: root, RetentionSize: 1}, 600, low)
 	if err != nil {
 		t.Fatalf("recoverable size pressure blocked inspection: %v", err)

@@ -7,12 +7,14 @@ import (
 	"hash/crc32"
 	"io"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -37,6 +39,7 @@ type SegmentStorage struct {
 	decoder           *zstd.Decoder
 	lock              *os.File
 	broken            error
+	integrityFailure  atomic.Pointer[segmentIntegrityFailure]
 	closed            bool
 	targetBytes       int64
 	retentionSize     int64
@@ -48,6 +51,7 @@ type SegmentStorage struct {
 	spaceProbe        func(string) (int64, error)
 	compactedSize     int64
 	reclaimPending    bool // deletion transaction still needs physical reclamation
+	retirementPending bool // verified generation published, old files still need cleanup
 	decodeSlots       chan struct{}
 	generationCreated bool
 	compactHook       func(stage string) error // test-only injected lifecycle fault; nil in normal use
@@ -127,24 +131,22 @@ func newSegmentStorageWithProbe(cfg Config, target int64, probe func(string) (in
 		s.noteRetentionFailure(err)
 		err = nil
 	}
-	if cfg.RetentionSize > 0 || cfg.RetentionDays > 0 {
-		s.worker.Go(func() {
-			t := time.NewTicker(time.Second)
-			defer t.Stop()
-			for {
-				select {
-				case <-s.stop:
-					return
-				case <-t.C:
-					s.mu.Lock()
-					if !s.closed && s.broken == nil {
-						s.runRetention()
-					}
-					s.mu.Unlock()
+	s.worker.Go(func() {
+		t := time.NewTicker(time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-s.stop:
+				return
+			case <-t.C:
+				s.mu.Lock()
+				if !s.closed && s.broken == nil && s.integrityFailure.Load() == nil && (s.retentionSize > 0 || s.retentionDays > 0 || s.retirementPending) {
+					s.runRetention()
 				}
+				s.mu.Unlock()
 			}
-		})
-	}
+		}
+	})
 	return s, nil
 }
 
@@ -572,6 +574,15 @@ func (s *SegmentStorage) rotate() error {
 }
 
 func (s *SegmentStorage) replay() error {
+	// A READY generation with STAGING still present has never accepted
+	// post-publication writes; all replacement frames must be complete.
+	// Truncating its final frame would discard previously acknowledged
+	// records/checkpoints and then retire the intact old generation.
+	_, stageErr := os.Lstat(filepath.Join(s.gen, segmentStagingName))
+	if stageErr != nil && !errors.Is(stageErr, os.ErrNotExist) {
+		return stageErr
+	}
+	allowTailRepair := errors.Is(stageErr, os.ErrNotExist)
 	files, err := os.ReadDir(s.gen)
 	if err != nil {
 		return err
@@ -604,7 +615,7 @@ func (s *SegmentStorage) replay() error {
 		if err != nil {
 			return err
 		}
-		end, err := s.replayFile(f, path, last)
+		end, err := s.replayFile(f, path, last && allowTailRepair)
 		if err != nil {
 			f.Close()
 			return fmt.Errorf("replay %s: %w", name, err)
@@ -621,7 +632,7 @@ func (s *SegmentStorage) replay() error {
 	return nil
 }
 
-func (s *SegmentStorage) replayFile(f *os.File, path string, last bool) (int64, error) {
+func (s *SegmentStorage) replayFile(f *os.File, path string, allowRepair bool) (int64, error) {
 	info, err := f.Stat()
 	if err != nil {
 		return 0, err
@@ -629,8 +640,8 @@ func (s *SegmentStorage) replayFile(f *os.File, path string, last bool) (int64, 
 	size := info.Size()
 	offset := int64(0)
 	truncate := func() (int64, error) {
-		if !last {
-			return 0, errors.New("incomplete frame in sealed segment")
+		if !allowRepair {
+			return 0, errors.New("incomplete frame in sealed or unpublished-write generation")
 		}
 		if err := f.Truncate(offset); err != nil {
 			return 0, err
@@ -673,6 +684,35 @@ func (s *SegmentStorage) replayFile(f *os.File, path string, last bool) (int64, 
 	return offset, nil
 }
 
+// Refuse a complete encoded frame before rotation or WriteAt if the disk
+// cannot safely accommodate it. This is a best-effort preflight, not an
+// operating-system reservation; unexpected write/sync errors remain fatal.
+// When automatic retention is active, new log records also preserve room
+// for a compacted generation. Metadata/deletion frames retain the smaller
+// floor so an explicit logical cleanup is possible under pressure.
+func (s *SegmentStorage) appendPreflight(n int64, hasRecords bool) error {
+	free, err := s.measureFreeSpace()
+	if err != nil {
+		return err
+	}
+	required := n + (1 << 20)
+	if hasRecords && (s.retentionSize > 0 || s.retentionDays > 0) {
+		if s.size > math.MaxInt64-n {
+			return ErrSegmentSpacePressure
+		}
+		projected := s.size + n
+		headroom := max(int64(8<<20), projected/10)
+		if projected > math.MaxInt64-headroom-n {
+			return ErrSegmentSpacePressure
+		}
+		required = max(required, n+projected+headroom)
+	}
+	if free < required {
+		return fmt.Errorf("%w: append requires %d available bytes (including safety headroom), have %d; free disk space and retry", ErrSegmentSpacePressure, required, free)
+	}
+	return nil
+}
+
 // append commits exactly one transaction before updating in-memory state.
 // An ambiguous write/sync failure poisons the open handle. Recovery can
 // determine whether a complete frame reached disk; no new writes may follow
@@ -690,6 +730,9 @@ func (s *SegmentStorage) append(tx segmentTxn) error {
 		return errors.New("compressed transaction exceeds frame bound")
 	}
 	n := int64(segmentHeaderSize + len(encoded))
+	if err = s.appendPreflight(n, len(tx.records) > 0); err != nil {
+		return err
+	}
 	if s.activeSize > 0 && s.activeSize+n > s.targetBytes {
 		if err = s.rotate(); err != nil {
 			s.broken = err
@@ -716,12 +759,26 @@ func (s *SegmentStorage) append(tx segmentTxn) error {
 	return nil
 }
 
+// Readers detect corruption while holding the generation read lock. Store
+// an immutable first integrity failure atomically before releasing that
+// lock; a waiting writer then fails its availability check before writing.
+// Do not try to upgrade the read lock, which can deadlock queued writers.
+type segmentIntegrityFailure struct{ err error }
+
+func (s *SegmentStorage) failIntegrity(err error) error {
+	s.integrityFailure.CompareAndSwap(nil, &segmentIntegrityFailure{err: err})
+	return fmt.Errorf("segment integrity failure; reopen database: %w", err)
+}
+
 func (s *SegmentStorage) available() error {
 	if s.closed {
 		return errors.New("segment database closed")
 	}
 	if s.broken != nil {
 		return fmt.Errorf("segment database needs reopening: %w", s.broken)
+	}
+	if failure := s.integrityFailure.Load(); failure != nil {
+		return fmt.Errorf("segment integrity failure; reopen database: %w", failure.err)
 	}
 	return nil
 }

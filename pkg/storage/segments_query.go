@@ -82,22 +82,33 @@ func (s *SegmentStorage) scanLive(tr *TimeRange, callback func(segmentRecord) er
 			var err error
 			f, err = os.Open(m.file)
 			if err != nil {
-				return err
+				return s.failIntegrity(err)
 			}
 			path = m.file
 		}
 		tx, err := readSegmentFrame(f, m, s.decoder)
 		if err != nil {
-			return err
+			return s.failIntegrity(err)
 		}
+		matched := 0
 		for ordinal, r := range tx.records {
 			ref, ok := s.index[r.key]
-			if !ok || ref.frame != frameID || ref.ordinal != ordinal || !inSegmentRange(r.ts, tr) {
+			if !ok || ref.frame != frameID || ref.ordinal != ordinal {
+				continue
+			}
+			matched++
+			if r.ts != ref.ts || r.level != ref.level {
+				return s.failIntegrity(errors.New("live frame metadata does not match index"))
+			}
+			if !inSegmentRange(r.ts, tr) {
 				continue
 			}
 			if err = callback(r); err != nil {
 				return err
 			}
+		}
+		if matched != m.live {
+			return s.failIntegrity(errors.New("live frame record count does not match index"))
 		}
 	}
 	return nil
@@ -141,7 +152,7 @@ func (s *SegmentStorage) QueryWithTimeRange(filter Filter, tr *TimeRange, limit,
 	err := s.scanLive(tr, func(r segmentRecord) error {
 		e, err := decodeIndexedRecord(r)
 		if err != nil {
-			return err
+			return s.failIntegrity(err)
 		}
 		if !filter.Match(e) {
 			return nil
@@ -198,8 +209,8 @@ func (s *SegmentStorage) readRankedPage(page segmentPage) ([]*LogEntry, error) {
 	ids := make([]int, 0)
 	for i, p := range page {
 		ref, ok := s.index[p.key]
-		if !ok {
-			return nil, errors.New("missing indexed page entry")
+		if !ok || ref.frame < 0 || ref.frame >= len(s.frames) {
+			return nil, s.failIntegrity(errors.New("missing indexed page entry"))
 		}
 		if _, exists := frames[ref.frame]; !exists {
 			ids = append(ids, ref.frame)
@@ -225,21 +236,21 @@ func (s *SegmentStorage) readRankedPage(page segmentPage) ([]*LogEntry, error) {
 			var err error
 			f, err = os.Open(m.file)
 			if err != nil {
-				return nil, err
+				return nil, s.failIntegrity(err)
 			}
 			path = m.file
 		}
 		tx, err := readSegmentFrame(f, m, s.decoder)
 		if err != nil {
-			return nil, err
+			return nil, s.failIntegrity(err)
 		}
 		for _, p := range frames[id] {
 			if p.ordinal < 0 || p.ordinal >= len(tx.records) || tx.records[p.ordinal].key != p.key {
-				return nil, errors.New("invalid indexed page ordinal")
+				return nil, s.failIntegrity(errors.New("invalid indexed page ordinal"))
 			}
 			e, err := decodeIndexedRecord(tx.records[p.ordinal])
 			if err != nil {
-				return nil, err
+				return nil, s.failIntegrity(err)
 			}
 			out[p.output] = e
 		}
@@ -293,7 +304,7 @@ func (s *SegmentStorage) GetFields(start, end time.Time) ([]FieldInfo, error) {
 	err := s.scanLive(&TimeRange{Start: start, End: end}, func(r segmentRecord) error {
 		e, err := decodeIndexedRecord(r)
 		if err != nil {
-			return err
+			return s.failIntegrity(err)
 		}
 		if e.Level != "" {
 			values["level"][e.Level]++
@@ -349,6 +360,9 @@ func (s *SegmentStorage) Scan(callback func(*LogEntry) error) error {
 	}()
 	for _, k := range sortedSegmentKeys(s.index) {
 		ref := s.index[k]
+		if ref.frame < 0 || ref.frame >= len(s.frames) {
+			return s.failIntegrity(errors.New("invalid indexed frame"))
+		}
 		if ref.frame != frame {
 			m := s.frames[ref.frame]
 			if path != m.file {
@@ -359,23 +373,23 @@ func (s *SegmentStorage) Scan(callback func(*LogEntry) error) error {
 				var err error
 				f, err = os.Open(m.file)
 				if err != nil {
-					return err
+					return s.failIntegrity(err)
 				}
 				path = m.file
 			}
 			tx, err := readSegmentFrame(f, m, s.decoder)
 			if err != nil {
-				return err
+				return s.failIntegrity(err)
 			}
 			records = tx.records
 			frame = ref.frame
 		}
-		if ref.ordinal >= len(records) {
-			return errors.New("invalid record ordinal")
+		if ref.ordinal < 0 || ref.ordinal >= len(records) || records[ref.ordinal].key != k || records[ref.ordinal].ts != ref.ts || records[ref.ordinal].level != ref.level {
+			return s.failIntegrity(errors.New("invalid record ordinal"))
 		}
 		e, err := decodeIndexedRecord(records[ref.ordinal])
 		if err != nil {
-			return err
+			return s.failIntegrity(err)
 		}
 		if err = callback(e); err != nil {
 			return err
@@ -452,20 +466,28 @@ func (s *SegmentStorage) deleteBeforeLocked(cutoff time.Time) (int, error) {
 	return s.deleteLocked(segmentDelete{kind: 2, cutoff: cutoff.UnixNano()})
 }
 
-var ErrSegmentSpacePressure = errors.New("insufficient free space for segment compaction")
+var ErrSegmentSpacePressure = errors.New("segment storage space pressure")
 
-// Compaction publishes a new generation only after its files are complete,
-// so require room for approximately another whole current generation plus
-// modest headroom. This is a conservative preflight, not an OS disk-space
-// reservation; external writers and compression differences can still race.
-func (s *SegmentStorage) compactPreflight() error {
+func (s *SegmentStorage) measureFreeSpace() (int64, error) {
 	probe := s.spaceProbe
 	if probe == nil {
 		probe = segmentAvailableBytes
 	}
 	free, err := probe(s.root)
 	if err != nil {
-		return fmt.Errorf("%w: cannot measure available bytes: %v", ErrSegmentSpacePressure, err)
+		return 0, fmt.Errorf("%w: cannot measure available bytes: %v", ErrSegmentSpacePressure, err)
+	}
+	return free, nil
+}
+
+// Compaction publishes a new generation only after its files are complete,
+// so require room for approximately another whole current generation plus
+// modest headroom. This is a conservative preflight, not an OS disk-space
+// reservation; external writers and compression differences can still race.
+func (s *SegmentStorage) compactPreflight() error {
+	free, err := s.measureFreeSpace()
+	if err != nil {
+		return err
 	}
 	headroom := max(int64(8<<20), s.size/10)
 	if s.size > math.MaxInt64-headroom || free < s.size+headroom {
@@ -525,6 +547,11 @@ func (s *SegmentStorage) compactLocked() (res CompactionResult, result error) {
 	if err := s.available(); err != nil {
 		return res, err
 	}
+	if s.retirementPending {
+		if err := s.retryRetirement(); err != nil {
+			return res, err
+		}
+	}
 	res.BeforeBytes = s.size
 	if s.size == 0 {
 		return res, nil
@@ -560,7 +587,10 @@ func (s *SegmentStorage) compactLocked() (res CompactionResult, result error) {
 		// generations on repeated errors. Ambiguous marker errors must remain
 		// for reopen to choose the newest verified READY generation.
 		if !markerAttempted && builder.generationCreated {
-			result = errors.Join(result, s.retireGeneration(generationDir{id: builder.genID, path: builder.gen}))
+			if err := s.retireGeneration(generationDir{id: builder.genID, path: builder.gen}); err != nil {
+				s.retirementPending = true
+				result = errors.Join(result, err)
+			}
 		}
 	}()
 	if err = builder.newGeneration(nextID + 1); err != nil {
@@ -661,6 +691,7 @@ func (s *SegmentStorage) compactLocked() (res CompactionResult, result error) {
 		}
 	}
 	err = errors.Join(err, syncSegmentDir(s.root))
+	s.retirementPending = err != nil
 	return res, err
 }
 func (s *SegmentStorage) CompactDatabaseFully() (CompactionResult, error) {
@@ -718,12 +749,50 @@ func oldestSegmentKeys(index map[string]segmentRef, n int) []string {
 	return keys
 }
 
+// A successfully published generation stays authoritative if old-file
+// retirement failed. Retry retirement independently of another rewrite.
+func (s *SegmentStorage) retryRetirement() error {
+	dirs, err := segmentGenerations(s.root)
+	if err != nil {
+		s.broken = err
+		return err
+	}
+	var currentReady bool
+	for _, d := range dirs {
+		if d.ready && d.id > s.genID {
+			s.broken = errors.New("unexpected newer committed generation; reopen database")
+			return s.broken
+		}
+		if d.id == s.genID && d.ready && d.path == s.gen {
+			currentReady = true
+		}
+	}
+	if !currentReady {
+		s.broken = errors.New("current committed generation missing; reopen database")
+		return s.broken
+	}
+	for _, d := range dirs {
+		if d.id != s.genID {
+			if err := s.retireGeneration(d); err != nil {
+				return err
+			}
+		}
+	}
+	s.retirementPending = false
+	return nil
+}
+
 // Retention semantics are a logical age and soft size budget, not a hard
 // filesystem quota. Transactions are never acknowledged before Sync; compaction
 // can temporarily require both generations. Time expiry and size pressure are
 // handled independently. The selected generation is always authoritative.
 func (s *SegmentStorage) enforceRetention() error {
 	s.lastRetention = time.Now()
+	if s.retirementPending {
+		if err := s.retryRetirement(); err != nil {
+			return err
+		}
+	}
 	if s.retentionDays > 0 {
 		_, err := s.deleteBeforeLocked(time.Now().AddDate(0, 0, -s.retentionDays))
 		if err != nil {

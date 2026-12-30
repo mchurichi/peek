@@ -647,3 +647,23 @@ func TestFileLineBoundary(t *testing.T) {
 		}
 	}
 }
+
+func TestOutOfRangeTimestampDoesNotStallCheckpoint(t *testing.T) {
+	h := setup(t)
+	input := "{\"time\":\"2500-01-01T00:00:00Z\",\"message\":\"unrepresentable\"}\nvalid\n"
+	h.write("", input)
+	h.start(true)
+	h.rows("valid")
+	g := h.state().Generations[0]
+	if g.Rejected != 1 || g.Offset != int64(len(input)) || !strings.Contains(g.LastRejection, "outside signed 64-bit nanoseconds") {
+		t.Fatalf("bad rejection/checkpoint: %+v", g)
+	}
+	h.start(false)
+	h.rows("valid")
+	h.append("", "next\n")
+	h.tick()
+	h.rows("valid", "next")
+	if h.state().Generations[0].Rejected != 1 {
+		t.Fatal("rejected line was replayed")
+	}
+}

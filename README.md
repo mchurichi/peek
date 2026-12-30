@@ -356,7 +356,7 @@ Default config location: `~/.peek/config.toml`
 
 The default storage directory is `~/.peek/segments`. A new directory starts with an empty history; existing legacy data in `~/.peek/db` is left untouched. Existing explicit `db_path` settings and `--db-path` are honoured, but a non-empty unrecognised store is rejected without conversion or deletion. Set `db_path` to a separate empty directory for this version; keep the earlier binary and its directory if you need to read historical data. There is no automatic migration.
 
-Retention uses event age and a size target, not a hard filesystem quota. Compaction may temporarily require extra space.
+Retention uses event age and a size target, not a hard filesystem quota. Compaction may temporarily require extra space. If space is insufficient, ingestion pauses before acknowledging the pending record; free space on the same filesystem to resume. Stdin stops with an error on a terminal or uncertain write failure rather than silently discarding later input. File collection resumes from its durable checkpoint.
 
 ```toml
 [storage]

@@ -3,6 +3,7 @@ package storage
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"hash/crc32"
 	"os"
 	"path/filepath"
@@ -369,7 +370,7 @@ func TestSegmentAgeReclaimResumesAfterPressureAndRestart(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	low := func(string) (int64, error) { return 0, nil }
+	low := func(string) (int64, error) { return 2 << 20, nil }
 	cfg := Config{DBPath: root, RetentionDays: 1}
 	for i := 0; i < 2; i++ {
 		var err error
@@ -403,5 +404,285 @@ func TestSegmentAgeReclaimResumesAfterPressureAndRestart(t *testing.T) {
 	}
 	if cp, err := s.SourceCheckpoint("app"); err != nil || !bytes.Equal(cp, []byte("offset")) {
 		t.Fatalf("checkpoint lost %q %v", cp, err)
+	}
+}
+
+func TestSegmentAppendPressureDoesNotAdvanceOrPoison(t *testing.T) {
+	root := t.TempDir()
+	s := openSegmentTest(t, root, 600)
+	defer s.Close()
+	now := time.Now()
+	if err := s.CommitSource("source", nil, []byte(" offset1"), []*LogEntry{segmentTestEntry("first", now, "INFO")}); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	before, active, gen := s.size, s.active.Name(), s.genID
+	s.spaceProbe = func(string) (int64, error) { return 0, nil }
+	s.mu.Unlock()
+	entry := segmentTestEntry("second", now.Add(time.Second), "INFO")
+	if err := s.CommitSource("source", []byte(" offset1"), []byte(" offset2"), []*LogEntry{entry}); !errors.Is(err, ErrSegmentSpacePressure) {
+		t.Fatalf("expected recoverable append pressure: %v", err)
+	}
+	if err := s.Store(entry); !errors.Is(err, ErrSegmentSpacePressure) {
+		t.Fatalf("expected space pressure from stdin-style store: %v", err)
+	}
+	s.mu.RLock()
+	size, path, newGen, broken := s.size, s.active.Name(), s.genID, s.broken
+	s.mu.RUnlock()
+	if size != before || path != active || gen != newGen || broken != nil {
+		t.Fatal("space refusal changed storage or poisoned it")
+	}
+	segmentIDs(t, s, "first")
+	if cp, err := s.SourceCheckpoint("source"); err != nil || !bytes.Equal(cp, []byte(" offset1")) {
+		t.Fatalf("checkpoint changed %q %v", cp, err)
+	}
+	s.mu.Lock()
+	s.spaceProbe = func(string) (int64, error) { return 1 << 30, nil }
+	s.mu.Unlock()
+	if err := s.CommitSource("source", []byte(" offset1"), []byte(" offset2"), []*LogEntry{entry}); err != nil {
+		t.Fatal(err)
+	}
+	segmentIDs(t, s, "first", "second")
+	if cp, err := s.SourceCheckpoint("source"); err != nil || !bytes.Equal(cp, []byte(" offset2")) {
+		t.Fatalf("checkpoint not advanced after retry %q %v", cp, err)
+	}
+}
+
+func TestSegmentRetentionAppendReservesCompactionRoom(t *testing.T) {
+	root := t.TempDir()
+	s := openSegmentTest(t, root, 600)
+	defer s.Close()
+	s.mu.Lock()
+	s.retentionSize = 100 << 20
+	s.spaceProbe = func(string) (int64, error) { return 2 << 20, nil }
+	s.mu.Unlock()
+	if err := s.Store(segmentTestEntry("keep", time.Now(), "INFO")); !errors.Is(err, ErrSegmentSpacePressure) {
+		t.Fatalf("append bypassed retention rewrite reserve: %v", err)
+	}
+	if err := s.CommitSource("source", nil, []byte("metadata"), nil); err != nil {
+		t.Fatalf("small checkpoint should fit fixed floor: %v", err)
+	}
+	segmentIDs(t, s)
+}
+
+func TestSegmentRetirementFailureRetriesWithoutAnotherRewrite(t *testing.T) {
+	root := t.TempDir()
+	_, oldID := seedCompactionFixture(t, root)
+	s := openSegmentTest(t, root, 600)
+	defer s.Close()
+	s.compactHook = func(stage string) error {
+		if stage == "after-retire-rename" {
+			return errors.New("injected retirement interruption")
+		}
+		return nil
+	}
+	if _, err := s.CompactDatabaseFully(); err == nil {
+		t.Fatal("expected partial cleanup failure")
+	}
+	retired := filepath.Join(root, numberName("retired-", oldID, ""))
+	s.mu.Lock()
+	gen := s.genID
+	pending := s.retirementPending
+	s.compactHook = nil
+	s.retentionRetryAt = time.Time{}
+	s.mu.Unlock()
+	if !pending || gen <= oldID {
+		t.Fatal("current generation not published or pending cleanup lost")
+	}
+	if _, err := os.Stat(retired); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	s.runRetention()
+	pending = s.retirementPending
+	after := s.genID
+	s.mu.Unlock()
+	if pending || after != gen {
+		t.Fatal("cleanup retried by rewrite or remained pending")
+	}
+	if _, err := os.Stat(retired); !os.IsNotExist(err) {
+		t.Fatalf("retired physical files remain: %v", err)
+	}
+	segmentIDs(t, s, "b", "c")
+}
+
+func TestSegmentPublishedStagingCannotTruncateIncompleteCheckpoint(t *testing.T) {
+	root := t.TempDir()
+	_, oldID := seedCompactionFixture(t, root)
+	runInterruptedCompaction(t, root, "after-ready")
+	dirs, err := segmentGenerations(root)
+	if err != nil || len(dirs) != 2 || !dirs[1].ready {
+		t.Fatalf("expected two ready generations: %+v %v", dirs, err)
+	}
+	newest := dirs[1].path
+	if err = os.WriteFile(filepath.Join(newest, segmentStagingName), []byte(segmentStaging), 0600); err != nil {
+		t.Fatal(err)
+	}
+	files, err := os.ReadDir(newest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var final string
+	for _, f := range files {
+		if _, ok := parseNumberName(f.Name(), "seg-", ".dat"); ok {
+			final = filepath.Join(newest, f.Name())
+		}
+	}
+	if final == "" {
+		t.Fatal("missing frame")
+	}
+	original, err := os.ReadFile(final)
+	if err != nil || len(original) <= segmentHeaderSize {
+		t.Fatalf("final checkpoint frame %v", err)
+	}
+	damaged := original[:len(original)-1]
+	if err = os.Truncate(final, int64(len(damaged))); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := NewSegmentStorage(Config{DBPath: root}); err == nil {
+		s.Close()
+		t.Fatal("repaired a published replacement and lost acknowledged checkpoint")
+	}
+	observed, err := os.ReadFile(final)
+	if err != nil || !bytes.Equal(observed, damaged) {
+		t.Fatal("damaged frame altered")
+	}
+	if _, err = os.Stat(filepath.Join(newest, segmentStagingName)); err != nil {
+		t.Fatal("STAGING cleared on corrupt replacement")
+	}
+	if _, err = os.Stat(filepath.Join(root, numberName("gen-", oldID, ""), "READY")); err != nil {
+		t.Fatal("intact older generation retired")
+	}
+}
+
+func corruptSegmentLiveFrame(t *testing.T, s *SegmentStorage) {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := s.frames[len(s.frames)-1]
+	f, err := os.OpenFile(m.file, os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	var b [1]byte
+	if _, err = f.ReadAt(b[:], m.offset+segmentHeaderSize); err != nil {
+		t.Fatal(err)
+	}
+	b[0] ^= 0x40
+	if _, err = f.WriteAt(b[:], m.offset+segmentHeaderSize); err != nil {
+		t.Fatal(err)
+	}
+	if err = f.Sync(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSegmentKnownLiveCorruptionPoisonsAllReadsAndWrites(t *testing.T) {
+	for _, op := range []string{"query", "fields", "scan", "compaction"} {
+		t.Run(op, func(t *testing.T) {
+			root := t.TempDir()
+			s := openSegmentTest(t, root, 600)
+			defer s.Close()
+			if err := s.CommitSource("app", nil, []byte("offset1"), []*LogEntry{segmentTestEntry("acked", time.Now(), "INFO")}); err != nil {
+				t.Fatal(err)
+			}
+			corruptSegmentLiveFrame(t, s)
+			var err error
+			switch op {
+			case "query":
+				_, _, err = s.Query(AllFilter{}, 10, 0)
+			case "fields":
+				_, err = s.GetFields(time.Time{}, time.Time{})
+			case "scan":
+				err = s.Scan(func(*LogEntry) error { return nil })
+			case "compaction":
+				_, err = s.CompactDatabaseFully()
+			}
+			if err == nil || s.integrityFailure.Load() == nil {
+				t.Fatalf("%s failed to poison: %v", op, err)
+			}
+			s.mu.RLock()
+			before := s.size
+			s.mu.RUnlock()
+			if err = s.CommitSource("app", []byte("offset1"), []byte("offset2"), []*LogEntry{segmentTestEntry("lost", time.Now(), "WARN")}); err == nil {
+				t.Fatal("acknowledged write behind known corruption")
+			}
+			if err = s.Store(segmentTestEntry("also-lost", time.Now(), "INFO")); err == nil {
+				t.Fatal("stdin write behind corruption")
+			}
+			s.mu.RLock()
+			after := s.size
+			cp := bytes.Clone(s.checkpoints["app"])
+			s.mu.RUnlock()
+			if before != after || !bytes.Equal(cp, []byte("offset1")) {
+				t.Fatalf("checkpoint or bytes changed: %d %d %q", before, after, cp)
+			}
+			if _, err = s.GetStats(); err == nil {
+				t.Fatal("poisoned store reported available")
+			}
+			if err = s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if reopened, err := NewSegmentStorage(Config{DBPath: root}); err == nil {
+				reopened.Close()
+				t.Fatal("corrupt committed data reopened")
+			}
+		})
+	}
+}
+
+func TestSegmentIntegrityPoisonPrecedesQueuedWriter(t *testing.T) {
+	s := openSegmentTest(t, t.TempDir(), 600)
+	defer s.Close()
+	now := time.Now()
+	if err := s.CommitSource("app", nil, []byte("one"), []*LogEntry{segmentTestEntry("first", now, "INFO")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Store(segmentTestEntry("corrupt", now.Add(time.Second), "INFO")); err != nil {
+		t.Fatal(err)
+	}
+	corruptSegmentLiveFrame(t, s)
+	f := &gatedSegmentFilter{entered: make(chan struct{}), release: make(chan struct{})}
+	defer func() {
+		select {
+		case <-f.release:
+		default:
+			close(f.release)
+		}
+	}()
+	queryDone := make(chan error, 1)
+	writerDone := make(chan error, 1)
+	go func() { _, _, err := s.Query(f, 10, 0); queryDone <- err }()
+	select {
+	case <-f.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("query did not begin")
+	}
+	go func() {
+		writerDone <- s.CommitSource("app", []byte("one"), []byte("two"), []*LogEntry{segmentTestEntry("later", now.Add(2*time.Second), "INFO")})
+	}()
+	close(f.release)
+	select {
+	case err := <-queryDone:
+		if err == nil {
+			t.Fatal("query ignored corruption")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("query deadlocked")
+	}
+	select {
+	case err := <-writerDone:
+		if err == nil {
+			t.Fatal("queued writer acknowledged behind known corruption")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("writer deadlocked")
+	}
+	s.mu.RLock()
+	cp := bytes.Clone(s.checkpoints["app"])
+	s.mu.RUnlock()
+	if !bytes.Equal(cp, []byte("one")) {
+		t.Fatal("queued writer advanced checkpoint")
 	}
 }

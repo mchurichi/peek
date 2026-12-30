@@ -579,16 +579,26 @@ loop:
 				continue
 			}
 			if item.line == "" {
+				item.acknowledge(ctx)
 				continue
 			}
 			e, err := pipe.Parse(item.line)
 			if err != nil {
 				log.Printf("Skipping invalid stdin line: %v", err)
+				item.acknowledge(ctx)
 				continue
 			}
-			if err = pipe.Commit("", nil, nil, []*storage.LogEntry{e}); err != nil {
-				log.Printf("Stdin store failed: %v", err)
+			// Do not consume another line until this parsed record has a
+			// durable outcome. Pressure is known before the append; ambiguous
+			// or terminal failures must stop the command, not discard input.
+			stop, err := commitStdinRecord(func() error {
+				return pipe.Commit("", nil, nil, []*storage.LogEntry{e})
+			}, shutdownSignals, serveErr, 500*time.Millisecond)
+			if stop {
+				result = err
+				break loop
 			}
+			item.acknowledge(ctx)
 		}
 	}
 	cancel()
@@ -601,9 +611,57 @@ loop:
 	return result
 }
 
+// commitStdinRecord retries only pressure refusals known to have happened
+// before writing. The caller retains exactly one parsed record during retries;
+// the unbuffered input channel propagates backpressure to the scanner and pipe.
+// A terminal or ambiguous error must be reported without retrying it blindly.
+func commitStdinRecord(commit func() error, shutdown <-chan os.Signal, serverError <-chan error, retry time.Duration) (bool, error) {
+	err := commit()
+	if errors.Is(err, storage.ErrSegmentSpacePressure) {
+		log.Printf("Stdin storage paused: %v; retaining input and retrying", err)
+	}
+	for errors.Is(err, storage.ErrSegmentSpacePressure) {
+		timer := time.NewTimer(retry)
+		select {
+		case <-shutdown:
+			timer.Stop()
+			return true, fmt.Errorf("stdin stopped with an uncommitted record: %w", err)
+		case serveErr := <-serverError:
+			timer.Stop()
+			return true, errors.Join(serveErr, fmt.Errorf("stdin stopped with an uncommitted record: %w", err))
+		case <-timer.C:
+			// If the delay and shutdown both became ready, prefer shutdown
+			// to starting another transaction after a stop request.
+			select {
+			case <-shutdown:
+				return true, fmt.Errorf("stdin stopped with an uncommitted record: %w", err)
+			case serveErr := <-serverError:
+				return true, errors.Join(serveErr, fmt.Errorf("stdin stopped with an uncommitted record: %w", err))
+			default:
+			}
+			err = commit()
+		}
+	}
+	if err != nil {
+		return true, fmt.Errorf("stdin store failed (record not acknowledged): %w", err)
+	}
+	return false, nil
+}
+
 type input struct {
 	line string
 	err  error
+	ack  chan<- struct{}
+}
+
+func (i input) acknowledge(ctx context.Context) {
+	if i.ack == nil {
+		return
+	}
+	select {
+	case i.ack <- struct{}{}:
+	case <-ctx.Done():
+	}
 }
 
 // Isolate a potentially blocking stdin read. The scanner never owns storage
@@ -613,9 +671,18 @@ func scanInput(ctx context.Context, r io.Reader) <-chan input {
 	go func() {
 		defer close(ch)
 		scanner := bufio.NewScanner(r)
+		ack := make(chan struct{})
 		for scanner.Scan() {
 			select {
-			case ch <- input{line: scanner.Text()}:
+			case ch <- input{line: scanner.Text(), ack: ack}:
+			case <-ctx.Done():
+				return
+			}
+			// Do not run Scan again while the caller retains an uncommitted
+			// record. The scanner's own bounded byte buffer may contain
+			// read-ahead; no additional token is consumed until acknowledged.
+			select {
+			case <-ack:
 			case <-ctx.Done():
 				return
 			}

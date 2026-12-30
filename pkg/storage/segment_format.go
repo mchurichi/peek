@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"strings"
-	"time"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -85,10 +84,10 @@ func makeSegmentRecord(e *LogEntry) (segmentRecord, error) {
 	if err != nil {
 		return segmentRecord{}, err
 	}
-	ts := e.Timestamp.UnixNano()
-	if !time.Unix(0, ts).Equal(e.Timestamp) {
-		return segmentRecord{}, errors.New("log timestamp is outside signed 64-bit nanoseconds")
+	if err := ValidateTimestamp(e.Timestamp); err != nil {
+		return segmentRecord{}, err
 	}
+	ts := e.Timestamp.UnixNano()
 	return segmentRecord{key: segmentLogKey(ts, e.ID), level: e.Level, ts: ts, raw: raw}, nil
 }
 
