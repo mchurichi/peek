@@ -41,7 +41,7 @@ Options:
   --version <vX.Y.Z>   Install a specific version (default: latest release)
   --install-dir <dir>  Install directory (default: ~/.local/bin)
   --system             Install to /usr/local/bin
-  --purge              With uninstall: remove all ~/.peek data and config
+  --purge              With uninstall: remove ~/.peek/segments and ~/.peek/config.toml only
   --force              With uninstall --purge: skip confirmation prompt
   -h, --help           Show help
 
@@ -224,7 +224,7 @@ confirm_purge() {
     fail "uninstall --purge requires confirmation. Re-run with --force in non-interactive mode."
   fi
 
-  printf 'This will permanently remove %s. Continue? [y/N]: ' "${HOME}/.peek" > /dev/tty
+  printf 'This will permanently remove %s and %s (legacy/custom stores are kept). Continue? [y/N]: ' "${HOME}/.peek/segments" "${HOME}/.peek/config.toml" > /dev/tty
   read -r response < /dev/tty || fail "unable to read confirmation from terminal"
   case "${response}" in
     y|Y|yes|YES|Yes)
@@ -313,11 +313,165 @@ install_binary() {
   esac
 }
 
+# Purge only recognised default segment data. Foreign files or a symlink at
+# the default path are intentionally retained rather than misidentified.
+purge_default_segments() (
+  segment_dir="$1"
+  if [ -L "${segment_dir}" ]; then
+    log "Keeping symlinked storage path ${segment_dir}"
+    return 0
+  fi
+  if [ ! -d "${segment_dir}" ]; then
+    return 0
+  fi
+  if [ ! -f "${segment_dir}/SEGMENTS_LOCK" ] || [ -L "${segment_dir}/SEGMENTS_LOCK" ]; then
+    rmdir "${segment_dir}" 2>/dev/null || log "Keeping unrecognised storage path ${segment_dir}"
+    return 0
+  fi
+  # The collector takes this same exclusive Linux lock. Keep the descriptor
+  # open throughout validation and deletion; never purge an active store.
+  command -v flock >/dev/null 2>&1 || fail "cannot safely purge storage without flock; install it and retry"
+  exec 9<"${segment_dir}/SEGMENTS_LOCK" || fail "cannot open the segment storage lock"
+  flock -n -x 9 || fail "default segment storage is locked; stop Peek and retry"
+  # Another purge may have removed this lock while we were opening it.
+  [ ! -L "${segment_dir}/SEGMENTS_LOCK" ] &&
+    [ "${segment_dir}/SEGMENTS_LOCK" -ef /proc/self/fd/9 ] ||
+    fail "default segment storage changed while locking; retry"
+  found_ready=0
+  for entry in "${segment_dir}"/* "${segment_dir}"/.[!.]* "${segment_dir}"/..?*; do
+    if [ ! -e "${entry}" ] && [ ! -L "${entry}" ]; then
+      continue
+    fi
+    name="${entry##*/}"
+    case "${name}" in
+      SEGMENTS_LOCK) continue ;;
+      gen-*|retired-*)
+        generation="${name#gen-}"
+        generation="${generation#retired-}"
+        if [ "${#generation}" -ne 20 ] || [ ! -d "${entry}" ] || [ -L "${entry}" ]; then
+          log "Keeping storage with unrecognised entries at ${segment_dir}"
+          return 0
+        fi
+        case "${generation}" in
+          00000000000000000000|*[!0-9]*) log "Keeping storage with unrecognised entries at ${segment_dir}"; return 0 ;;
+        esac
+        gen_ready=0
+        gen_staging=0
+        gen_nonempty=0
+        for file in "${entry}"/* "${entry}"/.[!.]* "${entry}"/..?*; do
+          if [ ! -e "${file}" ] && [ ! -L "${file}" ]; then
+            continue
+          fi
+          if [ ! -f "${file}" ] || [ -L "${file}" ]; then
+            log "Keeping storage with unrecognised entries at ${segment_dir}"
+            return 0
+          fi
+          base="${file##*/}"
+          case "${base}" in
+            READY)
+              if ! printf 'PEEK-SEGMENTS-V2\n' | cmp -s - "${file}"; then
+                log "Keeping storage with an unrecognised READY marker at ${segment_dir}"
+                return 0
+              fi
+              gen_ready=1
+              case "${name}" in gen-*) found_ready=1 ;; esac
+              ;;
+            READY.tmp)
+              if [ -s "${file}" ] && ! printf 'PEEK-SEGMENTS-V2\n' | cmp -s - "${file}"; then
+                log "Keeping storage with an unrecognised READY.tmp marker at ${segment_dir}"
+                return 0
+              fi
+              ;;
+            STAGING)
+              if ! printf 'PEEK-STAGING-V2\n' | cmp -s - "${file}"; then
+                log "Keeping storage with unrecognised staging marker at ${segment_dir}"
+                return 0
+              fi
+              gen_staging=1
+              ;;
+            seg-*.dat)
+              segment="${base#seg-}"
+              segment="${segment%.dat}"
+              if [ "${#segment}" -ne 20 ]; then
+                log "Keeping storage with unrecognised entries at ${segment_dir}"
+                return 0
+              fi
+              case "${segment}" in
+                00000000000000000000|*[!0-9]*) log "Keeping storage with unrecognised entries at ${segment_dir}"; return 0 ;;
+              esac
+              if [ -s "${file}" ]; then gen_nonempty=1; fi
+              ;;
+            *) log "Keeping storage with unrecognised entries at ${segment_dir}"; return 0 ;;
+          esac
+        done
+        case "${name}" in
+          gen-*)
+            if [ "${gen_nonempty}" -eq 1 ] && [ "${gen_ready}" -eq 0 ] && [ "${gen_staging}" -eq 0 ]; then
+              log "Keeping nonempty storage generation without a READY or STAGING marker at ${entry}"
+              return 0
+            fi
+            ;;
+        esac
+        ;;
+      *) log "Keeping storage with unrecognised entries at ${segment_dir}"; return 0 ;;
+    esac
+  done
+  if [ "${found_ready}" -ne 1 ]; then
+    log "Keeping storage without a recognised READY marker at ${segment_dir}"
+    return 0
+  fi
+  # Never unlink the lock in the live pathname first: another collector
+  # could create a fresh lock and write to that same directory during rm.
+  # Move the entire store atomically into a private sibling directory while
+  # retaining its lock. Only the moved store may be deleted.
+  command -v mountpoint >/dev/null 2>&1 ||
+    fail "cannot safely purge without mountpoint"
+  for check_path in "${segment_dir}" "${segment_dir}"/gen-* "${segment_dir}"/retired-*; do
+    [ -d "${check_path}" ] || continue
+    if mountpoint -q -- "${check_path}"; then
+      fail "refusing purge of mounted storage at ${check_path}"
+    else
+      [ "$?" -eq 32 ] || fail "cannot verify mount status of ${check_path}"
+    fi
+  done
+  store_device="$(stat -c %d -- "${segment_dir}")" ||
+    fail "cannot identify storage filesystem"
+  parent_device="$(stat -c %d -- "${segment_dir%/*}")" ||
+    fail "cannot identify parent filesystem"
+  [ "${store_device}" = "${parent_device}" ] ||
+    fail "cannot safely move storage across filesystems"
+  [ ! -L "${segment_dir}/SEGMENTS_LOCK" ] &&
+    [ "${segment_dir}/SEGMENTS_LOCK" -ef /proc/self/fd/9 ] ||
+    fail "default segment storage changed during validation; retry"
+  purge_stage="$(mktemp -d "${segment_dir%/*}/.segments-purge.XXXXXXXXXX")" ||
+    fail "cannot create private purge directory"
+  if mv --help 2>/dev/null | grep -q -- '--no-copy'; then
+    if ! mv --no-copy -T -- "${segment_dir}" "${purge_stage}/store"; then
+      rmdir "${purge_stage}" 2>/dev/null || true
+      fail "cannot atomically move default storage; original data has not been deleted"
+    fi
+  elif command -v python3 >/dev/null 2>&1; then
+    # Older coreutils mv can fall back to a copy and delete. os.rename
+    # instead makes the same atomic rename syscall, without copying.
+    if ! python3 -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "${segment_dir}" "${purge_stage}/store"; then
+      rmdir "${purge_stage}" 2>/dev/null || true
+      fail "cannot atomically move default storage; original data has not been deleted"
+    fi
+  else
+    rmdir "${purge_stage}" 2>/dev/null || true
+    fail "safe atomic purge requires mv --no-copy or python3"
+  fi
+  rm -rf --one-file-system -- "${purge_stage}" ||
+    fail "cannot finish deleting moved storage at ${purge_stage}"
+)
+
 uninstall_binary() {
   target="${INSTALL_DIR}/${BIN_NAME}"
   configure_privileges "${INSTALL_DIR}"
 
   if [ "${PURGE_ALL}" -eq 1 ]; then
+    # Never descend through a symlinked configuration directory during purge.
+    [ ! -L "${HOME}/.peek" ] || fail "refusing purge through a symlinked ~/.peek directory"
     # Confirm purge intent before deleting anything to avoid partial actions.
     confirm_purge
   fi
@@ -337,9 +491,12 @@ uninstall_binary() {
   if [ "${PURGE_ALL}" -eq 1 ]; then
     peek_dir="${HOME}/.peek"
     if [ -d "${peek_dir}" ]; then
-      log "Removing ${peek_dir}..."
-      rm -rf "${peek_dir}"
-      log "Removed ${peek_dir}"
+      # Do not delete legacy storage, custom db paths or unrelated files.
+      log "Removing default segment data and config from ${peek_dir}..."
+      purge_default_segments "${peek_dir}/segments"
+      rm -f "${peek_dir}/config.toml"
+      rmdir "${peek_dir}" 2>/dev/null || true
+      log "Legacy/custom storage and unrelated files were kept."
     else
       log "No directory found at ${peek_dir}"
     fi

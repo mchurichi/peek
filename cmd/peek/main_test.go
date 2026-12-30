@@ -136,7 +136,7 @@ func TestRunServerModeGracefulShutdown(t *testing.T) {
 	cfg.Server.AutoOpenBrowser = false
 	cfg.Server.Port = 0
 
-	installTestShutdown(t, 300 * time.Millisecond)
+	installTestShutdown(t, 300*time.Millisecond)
 
 	if err := runServerMode(cfg); err != nil {
 		t.Fatalf("runServerMode() error = %v", err)
@@ -164,7 +164,7 @@ func TestRunCollectModeProcessesInputAndShutsDown(t *testing.T) {
 		_ = w.Close()
 	}()
 
-	installTestShutdown(t, 500 * time.Millisecond)
+	installTestShutdown(t, 500*time.Millisecond)
 
 	if err := runCollectMode(cfg, true); err != nil {
 		t.Fatalf("runCollectMode() error = %v", err)
@@ -281,7 +281,7 @@ func TestMainCollectModeFlow(t *testing.T) {
 		_, _ = w.WriteString(`{"timestamp":"2025-01-01T00:00:00Z","level":"INFO","message":"from-main"}` + "\n")
 		_ = w.Close()
 	}()
-	installTestShutdown(t, 700 * time.Millisecond)
+	installTestShutdown(t, 700*time.Millisecond)
 
 	main()
 }
@@ -341,7 +341,7 @@ func TestRunServerModePortInUseReturnsError(t *testing.T) {
 	cfg.Server.Port = port
 
 	// Fail instead of hanging if the server unexpectedly acquires the port.
-	installTestShutdown(t, 5 * time.Second)
+	installTestShutdown(t, 5*time.Second)
 	err = runServerMode(cfg)
 	if err == nil {
 		t.Fatalf("expected server start error for occupied port")
@@ -350,9 +350,9 @@ func TestRunServerModePortInUseReturnsError(t *testing.T) {
 
 func TestRunDbStatsAndCleanWithExistingLogs(t *testing.T) {
 	dbPath := t.TempDir()
-	db, err := storage.NewBadgerStorage(storage.Config{DBPath: dbPath, RetentionSize: 1024 * 1024 * 100, RetentionDays: 30})
+	db, err := storage.Open(storage.Config{DBPath: dbPath, RetentionSize: 1024 * 1024 * 100, RetentionDays: 30})
 	if err != nil {
-		t.Fatalf("NewBadgerStorage() error = %v", err)
+		t.Fatalf("Open() error = %v", err)
 	}
 	if err := db.Store(&storage.LogEntry{ID: "1", Timestamp: time.Now().UTC().Add(-time.Hour), Level: "INFO", Message: "m1", Raw: "m1"}); err != nil {
 		t.Fatalf("Store() error = %v", err)
@@ -419,9 +419,9 @@ func TestMainFatalHelper(t *testing.T) {
 
 func TestRunCollectModeFreshModeWithExistingLogs(t *testing.T) {
 	dbPath := t.TempDir()
-	db, err := storage.NewBadgerStorage(storage.Config{DBPath: dbPath, RetentionSize: 1024 * 1024 * 100, RetentionDays: 30})
+	db, err := storage.Open(storage.Config{DBPath: dbPath, RetentionSize: 1024 * 1024 * 100, RetentionDays: 30})
 	if err != nil {
-		t.Fatalf("NewBadgerStorage() error = %v", err)
+		t.Fatalf("Open() error = %v", err)
 	}
 	if err := db.Store(&storage.LogEntry{ID: "seed", Timestamp: time.Now().UTC().Add(-time.Minute), Level: "INFO", Message: "seed", Raw: "seed"}); err != nil {
 		t.Fatalf("Store() error = %v", err)
@@ -450,7 +450,7 @@ func TestRunCollectModeFreshModeWithExistingLogs(t *testing.T) {
 		_ = w.Close()
 	}()
 
-	installTestShutdown(t, 500 * time.Millisecond)
+	installTestShutdown(t, 500*time.Millisecond)
 
 	if err := runCollectMode(cfg, false); err != nil {
 		t.Fatalf("runCollectMode(fresh mode) error = %v", err)

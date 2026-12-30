@@ -161,9 +161,9 @@ func dataset(tb testing.TB, p profile) []*storage.LogEntry {
 	return entries
 }
 
-func openDB(tb testing.TB) *storage.BadgerStorage {
+func openDB(tb testing.TB) storage.Engine {
 	tb.Helper()
-	db, err := storage.NewBadgerStorage(storage.Config{DBPath: tb.TempDir()})
+	db, err := storage.Open(storage.Config{DBPath: tb.TempDir()})
 	if err != nil {
 		tb.Fatal(err)
 	}

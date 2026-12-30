@@ -20,7 +20,7 @@ import (
 type fixture struct {
 	*testing.T
 	dir, path string
-	db        *storage.BadgerStorage
+	db        storage.Engine
 	m         *Manager
 	now       time.Time
 	published []string
@@ -36,7 +36,7 @@ func check(t *testing.T, err error) {
 func setup(t *testing.T) *fixture {
 	t.Helper()
 	dir := t.TempDir()
-	db, err := storage.NewBadgerStorage(storage.Config{DBPath: filepath.Join(dir, "db")})
+	db, err := storage.Open(storage.Config{DBPath: filepath.Join(dir, "db")})
 	check(t, err)
 	h := &fixture{T: t, dir: dir, path: filepath.Join(dir, "app.log"), db: db, now: time.Now()}
 	t.Cleanup(func() {
@@ -418,7 +418,7 @@ func (c crashStore) CommitSource(path string, prev, next []byte, entries []*stor
 func TestCrashRecovery(t *testing.T) {
 	if at := os.Getenv("PEEK_TEST_CRASH"); at != "" {
 		dir := os.Getenv("PEEK_TEST_DIR")
-		db, err := storage.NewBadgerStorage(storage.Config{DBPath: filepath.Join(dir, "db")})
+		db, err := storage.Open(storage.Config{DBPath: filepath.Join(dir, "db")})
 		check(t, err)
 		p := ingest.New(crashStore{db, at}, "auto", func(*storage.LogEntry) {})
 		m, err := New(p, []string{filepath.Join(dir, "app.log")}, true, "")
@@ -437,7 +437,7 @@ func TestCrashRecovery(t *testing.T) {
 			if err == nil || cmd.ProcessState.ExitCode() != 77 {
 				t.Fatalf("child: %v %s", err, output)
 			}
-			db, err := storage.NewBadgerStorage(storage.Config{DBPath: filepath.Join(dir, "db")})
+			db, err := storage.Open(storage.Config{DBPath: filepath.Join(dir, "db")})
 			check(t, err)
 			defer db.Close()
 			h := &fixture{T: t, dir: dir, path: path, db: db, now: time.Now()}
@@ -645,5 +645,25 @@ func TestFileLineBoundary(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestOutOfRangeTimestampDoesNotStallCheckpoint(t *testing.T) {
+	h := setup(t)
+	input := "{\"time\":\"2500-01-01T00:00:00Z\",\"message\":\"unrepresentable\"}\nvalid\n"
+	h.write("", input)
+	h.start(true)
+	h.rows("valid")
+	g := h.state().Generations[0]
+	if g.Rejected != 1 || g.Offset != int64(len(input)) || !strings.Contains(g.LastRejection, "outside signed 64-bit nanoseconds") {
+		t.Fatalf("bad rejection/checkpoint: %+v", g)
+	}
+	h.start(false)
+	h.rows("valid")
+	h.append("", "next\n")
+	h.tick()
+	h.rows("valid", "next")
+	if h.state().Generations[0].Rejected != 1 {
+		t.Fatal("rejected line was replayed")
 	}
 }

@@ -24,7 +24,16 @@ func New(db Backend, format string, publish func(*storage.LogEntry)) *Pipeline {
 }
 
 func (p *Pipeline) Parse(line string) (*storage.LogEntry, error) {
-	return p.detector.ParseWithFormat(line, p.format)
+	entry, err := p.detector.ParseWithFormat(line, p.format)
+	if err != nil {
+		return nil, err
+	}
+	// A malformed timestamp is a per-record rejection, not a permanent
+	// failed batch that stalls a followed file's durable byte cursor.
+	if err := storage.ValidateTimestamp(entry.Timestamp); err != nil {
+		return nil, err
+	}
+	return entry, nil
 }
 
 // Commit only publishes entries once their storage transaction succeeds.

@@ -1,6 +1,6 @@
 # Peek
 
-Minimalist CLI log collector and web UI. Single Go binary — reads structured logs from stdin or local files, stores in BadgerDB, serves a real-time web dashboard.
+Minimalist CLI log collector and web UI. Single Go binary — reads structured logs from stdin or local files, stores in compressed durable segments, serves a real-time web dashboard.
 
 ## Build & Run
 
@@ -62,12 +62,14 @@ cmd/peek/main.go          CLI entry point, flag parsing, collect/standalone rout
 internal/benchmark/        Test-only deterministic fixtures, oracle and Go component benchmarks
 internal/follow/           File reconciliation, framing, recovery and diagnostics
 internal/ingest/           Shared parser, storage and post-commit publication
-pkg/storage/checkpoint.go  Compare-and-commit file snapshots and log batches
+pkg/storage/segment_format.go  Checksummed transaction frame format
 internal/config/config.go  TOML config, defaults, size parsing
 pkg/parser/detector.go     Auto-detection of log formats (JSON, logfmt)
 pkg/parser/parser.go       JSON and logfmt parsers
-pkg/storage/types.go       LogEntry struct, FieldInfo struct, Filter interface, Stats
-pkg/storage/badger.go      BadgerDB: Store, Query, Scan, GetFields, retention
+pkg/storage/types.go       LogEntry and FieldInfo
+pkg/storage/common.go      Shared storage types, filters and status
+pkg/storage/segments.go    Durable append, replay, checkpoints and lifecycle
+pkg/storage/segments_query.go  Query, Scan, GetFields, retention and compaction
 pkg/query/lucene.go        Lucene query parser (AND/OR/NOT, field:value, wildcards, ranges)
 pkg/server/server.go       HTTP server, /query, /fields, WebSocket /logs, broadcast
 pkg/server/index.html      Web UI (embedded via //go:embed)
@@ -110,7 +112,7 @@ scripts/get-peek.sh        Linux install/uninstall script for GitHub release bin
 ## Dependencies
 
 - Go 1.27.3 (pinned in `go.mod` and `mise.toml`; CI and release builds use `go.mod`)
-- BadgerDB, Gorilla WebSocket, BurntSushi/toml, golang.org/x/sys/windows for file handles
+- klauspost/compress (Zstandard), Gorilla WebSocket, BurntSushi/toml, golang.org/x/sys/windows for file handles
 - Frontend: VanJS (~1KB, bundled in binary), no build step
 - E2E: `@playwright/test` runner + `playwright` (Node.js)
 - Release: GoReleaser via GitHub Actions
@@ -118,7 +120,7 @@ scripts/get-peek.sh        Linux install/uninstall script for GitHub release bin
 ## Architecture
 
 ```
-stdin or file follower → internal/ingest → BadgerDB (~/.peek/db)
+stdin or file follower → internal/ingest → segments (~/.peek/segments)
                                          ↕
                               HTTP Server (localhost:8080)
                               ├─ GET  /sources (file diagnostics)
@@ -130,7 +132,7 @@ stdin or file follower → internal/ingest → BadgerDB (~/.peek/db)
                               └─ Web UI (embedded)
 ```
 
-BadgerDB keys: `log:{timestamp_nano}:{id}` — enables time-range key seeking.
+Storage index references committed transaction frames; source checkpoints are separate metadata. Never automatically migrate or overwrite unrecognised stores.
 
 ## Code Conventions
 
@@ -143,9 +145,11 @@ BadgerDB keys: `log:{timestamp_nano}:{id}` — enables time-range key seeking.
 ### Go
 - Standard layout: `cmd/`, `pkg/`, `internal/`
 - Wrap errors: `fmt.Errorf("context: %w", err)`
-- Keep storage lock ownership and Badger transaction boundaries explicit; avoid holding locks over long scans.
+- Keep storage lock ownership and durable frame transaction boundaries explicit. Bound concurrent decoders; long scans use a generation-consistent read snapshot and may delay writes. Never let a queued reader hold a generation lock.
 - All query filters implement `Filter` interface: `Match(*LogEntry) bool`
-- Key prefixes: `log:` and `follow:v1:`. Keep progress and gap metadata out of log scans.
+- Keep source progress and gap metadata out of log scans, retention and ordinary cleaning.
+- **Storage safety:** Never acknowledge records or file progress before the same synced frame commits. Fail closed on ambiguous write/sync failures, corrupt committed frames, unknown required format versions/types, and incompatible stores. Preserve optional extension bytes on rewrite. Never fall back to an older generation when the newest committed one is corrupt.
+- Verify rewritten records and checkpoints before publishing a replacement READY; sync and clear STAGING before accepting writes, then rename old generations to retired names before deleting files. An interrupted retirement must not affect the authoritative generation. A nonempty generation with neither READY nor STAGING is ambiguous; preserve it for recovery. Do not treat a soft retention target or free-space preflight as a physical quota.
 
 ### Web UI
 - VanJS reactive state via `van.state()` and `van.derive()`
@@ -181,8 +185,8 @@ BadgerDB keys: `log:{timestamp_nano}:{id}` — enables time-range key seeking.
 - **No `<table>` elements**: the log table is CSS Grid
 - **No VanJS state mutation**: always replace (`logs.val = [...logs.val, entry]`)
 - **Filter interface**: new query features must implement `Match(*LogEntry) bool`
-- **BadgerDB key format**: maintain `log:{timestamp_nano}:{id}` — time-range optimizations depend on it
-- **File recovery**: commit file records and byte progress in one synced Badger transaction. Publish only after commit. Preserve checkpoints during log retention and cleaning. See `docs/README.md` for the generation and gap contract.
+- **Segment format**: preserve validated frame boundaries, checksums and versioned markers; incompatible data must fail closed, never be overwritten.
+- **File recovery**: commit file records and byte progress in one synced frame transaction. Publish only after commit. Preserve checkpoints during log retention and cleaning. See `docs/README.md` for the generation and gap contract.
 - **New UI features need E2E tests** following the existing Playwright pattern
 - **Run Go and test commands via mise**: use `mise exec -- ...` for `go`, `node`, and `npm` commands documented here
 - **Documentation:** Keep README.md user-facing and docs/README.md focused on current architecture, behaviour, setup, development and testing. Do not include historical issue/PR numbers, experiment narratives or temporary benchmarking results. Document durable benchmark commands and reproducible procedures where relevant. Keep experiment evidence and implementation history in GitHub issues and PRs. Update the appropriate documentation when behaviour changes.

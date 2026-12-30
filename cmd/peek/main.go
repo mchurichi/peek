@@ -163,8 +163,8 @@ COLLECT OPTIONS:
     --no-follow            Ignore configured file inputs
     --all                  Show all historic logs alongside new ones (default: only current session)
     --config FILE          Path to config file (default: ~/.peek/config.toml)
-    --db-path PATH         Database path (default: ~/.peek/db)
-    --retention-size SIZE  Max storage (e.g., 1GB, 500MB)
+    --db-path PATH         Database path (default: ~/.peek/segments)
+    --retention-size SIZE  Storage size target (e.g., 1GB, 500MB)
     --retention-days DAYS  Max age of logs (e.g., 7, 30)
     --format FORMAT        auto | json | logfmt (default: auto)
     --port PORT            HTTP port for web UI (default: 8080)
@@ -172,7 +172,7 @@ COLLECT OPTIONS:
 
 STANDALONE OPTIONS:
     --config FILE      Path to config file (default: ~/.peek/config.toml)
-    --db-path PATH     Database path (default: ~/.peek/db)
+    --db-path PATH     Database path (default: ~/.peek/segments)
     --port PORT        HTTP port (default: 8080)
     --no-browser       Don't auto-open browser
 
@@ -268,7 +268,7 @@ func runDbStats(args []string) error {
 		RetentionDays: cfg.Storage.RetentionDays,
 	}
 
-	db, err := storage.NewBadgerStorage(storageCfg)
+	db, err := storage.Open(storageCfg)
 	if err != nil {
 		return fmt.Errorf("failed to initialize storage: %w", err)
 	}
@@ -334,7 +334,7 @@ func runDbClean(args []string) error {
 		RetentionDays: cfg.Storage.RetentionDays,
 	}
 
-	db, err := storage.NewBadgerStorage(storageCfg)
+	db, err := storage.Open(storageCfg)
 	if err != nil {
 		return fmt.Errorf("failed to initialize storage: %w", err)
 	}
@@ -486,7 +486,7 @@ func resetSource(args []string) error {
 	if err != nil {
 		return err
 	}
-	db, err := storage.NewBadgerStorage(storage.Config{DBPath: expandPath(cfg.Storage.DBPath)})
+	db, err := storage.Open(storage.Config{DBPath: expandPath(cfg.Storage.DBPath)})
 	if err != nil {
 		return err
 	}
@@ -510,7 +510,7 @@ func run(cfg *config.Config, stdin, showAll bool) (result error) {
 	defer signal.Stop(shutdownSignals)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	db, err := storage.NewBadgerStorage(storage.Config{
+	db, err := storage.Open(storage.Config{
 		DBPath: expandPath(cfg.Storage.DBPath), RetentionSize: cfg.GetRetentionSizeBytes(), RetentionDays: cfg.Storage.RetentionDays,
 	})
 	if err != nil {
@@ -579,16 +579,26 @@ loop:
 				continue
 			}
 			if item.line == "" {
+				item.acknowledge(ctx)
 				continue
 			}
 			e, err := pipe.Parse(item.line)
 			if err != nil {
 				log.Printf("Skipping invalid stdin line: %v", err)
+				item.acknowledge(ctx)
 				continue
 			}
-			if err = pipe.Commit("", nil, nil, []*storage.LogEntry{e}); err != nil {
-				log.Printf("Stdin store failed: %v", err)
+			// Do not consume another line until this parsed record has a
+			// durable outcome. Pressure is known before the append; ambiguous
+			// or terminal failures must stop the command, not discard input.
+			stop, err := commitStdinRecord(func() error {
+				return pipe.Commit("", nil, nil, []*storage.LogEntry{e})
+			}, shutdownSignals, serveErr, 500*time.Millisecond)
+			if stop {
+				result = err
+				break loop
 			}
+			item.acknowledge(ctx)
 		}
 	}
 	cancel()
@@ -601,9 +611,57 @@ loop:
 	return result
 }
 
+// commitStdinRecord retries only pressure refusals known to have happened
+// before writing. The caller retains exactly one parsed record during retries;
+// the unbuffered input channel propagates backpressure to the scanner and pipe.
+// A terminal or ambiguous error must be reported without retrying it blindly.
+func commitStdinRecord(commit func() error, shutdown <-chan os.Signal, serverError <-chan error, retry time.Duration) (bool, error) {
+	err := commit()
+	if errors.Is(err, storage.ErrSegmentSpacePressure) {
+		log.Printf("Stdin storage paused: %v; retaining input and retrying", err)
+	}
+	for errors.Is(err, storage.ErrSegmentSpacePressure) {
+		timer := time.NewTimer(retry)
+		select {
+		case <-shutdown:
+			timer.Stop()
+			return true, fmt.Errorf("stdin stopped with an uncommitted record: %w", err)
+		case serveErr := <-serverError:
+			timer.Stop()
+			return true, errors.Join(serveErr, fmt.Errorf("stdin stopped with an uncommitted record: %w", err))
+		case <-timer.C:
+			// If the delay and shutdown both became ready, prefer shutdown
+			// to starting another transaction after a stop request.
+			select {
+			case <-shutdown:
+				return true, fmt.Errorf("stdin stopped with an uncommitted record: %w", err)
+			case serveErr := <-serverError:
+				return true, errors.Join(serveErr, fmt.Errorf("stdin stopped with an uncommitted record: %w", err))
+			default:
+			}
+			err = commit()
+		}
+	}
+	if err != nil {
+		return true, fmt.Errorf("stdin store failed (record not acknowledged): %w", err)
+	}
+	return false, nil
+}
+
 type input struct {
 	line string
 	err  error
+	ack  chan<- struct{}
+}
+
+func (i input) acknowledge(ctx context.Context) {
+	if i.ack == nil {
+		return
+	}
+	select {
+	case i.ack <- struct{}{}:
+	case <-ctx.Done():
+	}
 }
 
 // Isolate a potentially blocking stdin read. The scanner never owns storage
@@ -613,9 +671,18 @@ func scanInput(ctx context.Context, r io.Reader) <-chan input {
 	go func() {
 		defer close(ch)
 		scanner := bufio.NewScanner(r)
+		ack := make(chan struct{})
 		for scanner.Scan() {
 			select {
-			case ch <- input{line: scanner.Text()}:
+			case ch <- input{line: scanner.Text(), ack: ack}:
+			case <-ctx.Done():
+				return
+			}
+			// Do not run Scan again while the caller retains an uncommitted
+			// record. The scanner's own bounded byte buffer may contain
+			// read-ahead; no additional token is consumed until acknowledged.
+			select {
+			case <-ack:
 			case <-ctx.Done():
 				return
 			}

@@ -14,6 +14,8 @@ func TestStdinLineBoundary(t *testing.T) {
 				line := strings.Repeat("x", size+1-len(ending))
 				var items []input
 				for item := range scanInput(t.Context(), strings.NewReader("before\n"+line+ending+"after\n")) {
+					item.acknowledge(t.Context())
+					item.ack = nil
 					items = append(items, item)
 				}
 				if len(items) < 2 || items[0] != (input{line: "before"}) {

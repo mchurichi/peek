@@ -19,7 +19,7 @@ import (
 )
 
 // One owner, no queues. Process at most one bounded chunk per generation
-// per round. A slow Badger commit applies backpressure directly to readers.
+// per round. A slow storage commit applies backpressure directly to readers.
 type Manager struct {
 	pipe            *ingest.Pipeline
 	patterns        []string

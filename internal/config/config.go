@@ -48,7 +48,7 @@ func DefaultConfig() *Config {
 		Storage: StorageConfig{
 			RetentionSize: "1GB",
 			RetentionDays: 7,
-			DBPath:        filepath.Join(home, ".peek", "db"),
+			DBPath:        filepath.Join(home, ".peek", "segments"),
 		},
 		Server: ServerConfig{
 			Port:            8080,

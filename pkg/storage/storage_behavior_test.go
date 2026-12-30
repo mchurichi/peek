@@ -7,17 +7,17 @@ import (
 	"time"
 )
 
-func newBehaviorStorage(t *testing.T) *BadgerStorage {
+func newBehaviorStorage(t *testing.T) *SegmentStorage {
 	t.Helper()
-	s, err := NewBadgerStorage(Config{DBPath: t.TempDir(), RetentionSize: 1024 * 1024 * 100, RetentionDays: 30})
+	s, err := NewSegmentStorage(Config{DBPath: t.TempDir(), RetentionSize: 1024 * 1024 * 100, RetentionDays: 30})
 	if err != nil {
-		t.Fatalf("NewBadgerStorage() error = %v", err)
+		t.Fatalf("NewSegmentStorage() error = %v", err)
 	}
 	t.Cleanup(func() { _ = s.Close() })
 	return s
 }
 
-func addEntry(t *testing.T, s *BadgerStorage, id string, ts time.Time, level string, fields map[string]interface{}) {
+func addEntry(t *testing.T, s *SegmentStorage, id string, ts time.Time, level string, fields map[string]interface{}) {
 	t.Helper()
 	if err := s.Store(&LogEntry{ID: id, Timestamp: ts, Level: level, Message: id, Fields: fields, Raw: id}); err != nil {
 		t.Fatalf("Store(%s) error = %v", id, err)
@@ -95,7 +95,10 @@ func TestSubscribeAndMaintenanceAPIs(t *testing.T) {
 	addEntry(t, s, "sub-1", now.Add(150*time.Millisecond), "INFO", map[string]interface{}{"service": "api"})
 
 	select {
-	case <-ch:
+	case row, ok := <-ch:
+		if !ok || row.ID != "sub-1" {
+			t.Fatalf("unexpected subscription result %v", row)
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for subscription update")
 	}
@@ -113,29 +116,30 @@ func TestSubscribeAndMaintenanceAPIs(t *testing.T) {
 	}
 }
 
-func TestInternalRetentionHelpersAndCompactDatabase(t *testing.T) {
+func TestRetentionHelpersAndCompactDatabase(t *testing.T) {
 	s := newBehaviorStorage(t)
 	now := time.Now().UTC()
 	addEntry(t, s, "a", now.Add(-3*time.Hour), "INFO", nil)
 	addEntry(t, s, "b", now.Add(-2*time.Hour), "INFO", nil)
 	addEntry(t, s, "c", now.Add(-time.Hour), "INFO", nil)
-
-	if err := s.deleteOldestEntries(1); err != nil {
-		t.Fatalf("deleteOldestEntries() error = %v", err)
+	if n, err := s.DeleteOlderThan(now.Add(-150 * time.Minute)); err != nil || n != 1 {
+		t.Fatalf("oldest deletion: %d %v", n, err)
 	}
-
-	// CompactDatabase may report no rewrite depending on DB state; both are acceptable.
-	_ = s.CompactDatabase()
-
-	s.retentionSize = 1
-	if err := s.enforceRetention(); err != nil {
-		t.Fatalf("enforceRetention(size) error = %v", err)
+	if err := s.CompactDatabase(); err != nil {
+		t.Fatal(err)
 	}
-
+	addEntry(t, s, "expired", now.AddDate(0, 0, -2), "INFO", nil)
+	s.mu.Lock()
 	s.retentionSize = 0
 	s.retentionDays = 1
-	if err := s.enforceRetention(); err != nil {
-		t.Fatalf("enforceRetention(days) error = %v", err)
+	err := s.enforceRetention()
+	s.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, total, err := s.Query(AllFilter{}, 100, 0)
+	if err != nil || total != 2 || len(rows) != 2 || rows[0].ID != "b" || rows[1].ID != "c" {
+		t.Fatalf("unexpected retained records: count=%d rows=%v error=%v", total, rows, err)
 	}
 }
 
@@ -151,9 +155,9 @@ func TestScanPropagatesCallbackError(t *testing.T) {
 }
 
 func TestCompactDatabaseFullyAfterCloseReturnsError(t *testing.T) {
-	s, err := NewBadgerStorage(Config{DBPath: t.TempDir(), RetentionSize: 1024 * 1024 * 100, RetentionDays: 30})
+	s, err := NewSegmentStorage(Config{DBPath: t.TempDir(), RetentionSize: 1024 * 1024 * 100, RetentionDays: 30})
 	if err != nil {
-		t.Fatalf("NewBadgerStorage() error = %v", err)
+		t.Fatalf("NewSegmentStorage() error = %v", err)
 	}
 	if err := s.Store(&LogEntry{ID: "closed", Timestamp: time.Now().UTC(), Level: "INFO", Message: "closed", Raw: "closed"}); err != nil {
 		t.Fatalf("Store() error = %v", err)
@@ -188,9 +192,16 @@ func TestGetStatsTracksUnknownLevelAndExpandPath(t *testing.T) {
 
 func TestEnforceRetentionNoopWhenDisabled(t *testing.T) {
 	s := newBehaviorStorage(t)
+	addEntry(t, s, "keep", time.Now(), "INFO", nil)
+	s.mu.Lock()
 	s.retentionDays = 0
 	s.retentionSize = 0
-	if err := s.enforceRetention(); err != nil {
+	err := s.enforceRetention()
+	s.mu.Unlock()
+	if err != nil {
 		t.Fatalf("enforceRetention() error = %v", err)
+	}
+	if _, n, err := s.Query(AllFilter{}, 100, 0); err != nil || n != 1 {
+		t.Fatalf("disabled retention changed rows: %d %v", n, err)
 	}
 }

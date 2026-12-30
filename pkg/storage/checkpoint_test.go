@@ -8,7 +8,7 @@ import (
 
 func TestCheckpointTransactionAndRetention(t *testing.T) {
 	path := t.TempDir()
-	db, err := NewBadgerStorage(Config{DBPath: path})
+	db, err := NewSegmentStorage(Config{DBPath: path})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +43,7 @@ func TestCheckpointTransactionAndRetention(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db, err = NewBadgerStorage(Config{DBPath: path, RetentionDays: 1})
+	db, err = NewSegmentStorage(Config{DBPath: path, RetentionDays: 1})
 	if err != nil {
 		t.Fatal(err)
 	}

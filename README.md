@@ -19,7 +19,7 @@ $ kubectl logs -l app=frontdesk -w | peek
 - 🚀 **Single binary** - No external runtime dependencies
 - 📁 **Local file following** - Durable checkpoints, glob discovery, rotation recovery and gap diagnostics
 - 📊 **Structured log support** - Auto-detects JSON and logfmt (key-value) formats
-- 💾 **Local storage** - BadgerDB with configurable retention
+- 💾 **Local storage** - Compressed local segments with configurable retention
 - 🔍 **Lucene queries** - Powerful search syntax
 - ⚡ **Real-time updates** - WebSocket streaming
 - 🎨 **Web UI** - Clean, minimal interface
@@ -42,7 +42,7 @@ curl -fsSL https://raw.githubusercontent.com/mchurichi/peek/main/scripts/get-pee
 # Linux uninstall (remove binary only)
 curl -fsSL https://raw.githubusercontent.com/mchurichi/peek/main/scripts/get-peek.sh | sh -s -- uninstall
 
-# Linux uninstall + remove all ~/.peek data/config
+# Linux uninstall + remove default segment data and config (preserves legacy/custom stores)
 curl -fsSL https://raw.githubusercontent.com/mchurichi/peek/main/scripts/get-peek.sh | sh -s -- uninstall --purge
 
 # Linux uninstall + purge non-interactively
@@ -221,8 +221,8 @@ Options:
   --no-follow            Disable configured file inputs
   --all                  Show all historic logs alongside new ones (default: fresh mode)
   --config FILE          Path to config file (default: ~/.peek/config.toml)
-  --db-path PATH         Database path (default: ~/.peek/db)
-  --retention-size SIZE  Max storage (e.g., 1GB, 500MB)
+  --db-path PATH         Database path (default: ~/.peek/segments)
+  --retention-size SIZE  Storage size target (e.g., 1GB, 500MB)
   --retention-days DAYS  Max age of logs (default: 7)
   --format FORMAT        auto | json | logfmt (default: auto)
   --port PORT            HTTP port for embedded web UI (default: 8080)
@@ -240,7 +240,7 @@ peek --no-follow [OPTIONS]
 Options:
   --no-follow        Disable configured file inputs
   --config FILE      Path to config file (default: ~/.peek/config.toml)
-  --db-path PATH    Database path (default: ~/.peek/db)
+  --db-path PATH    Database path (default: ~/.peek/segments)
   --port PORT       HTTP port (default: 8080)
   --no-browser      Don't auto-open browser
   --help             Show help
@@ -262,11 +262,11 @@ peek db reset-source --path FILE --force
 
 Options for 'db stats':
   --config FILE      Path to config file (default: ~/.peek/config.toml)
-  --db-path PATH     Database path (default: ~/.peek/db)
+  --db-path PATH     Database path (default: ~/.peek/segments)
 
 Options for 'db clean':
   --config FILE          Path to config file (default: ~/.peek/config.toml)
-  --db-path PATH         Database path (default: ~/.peek/db)
+  --db-path PATH         Database path (default: ~/.peek/segments)
   --older-than DURATION  Delete logs older than duration (e.g., 24h, 7d, 2w)
   --level LEVEL          Delete only logs matching level (e.g., DEBUG)
   --force                Skip confirmation prompt
@@ -280,7 +280,7 @@ peek db stats
 # Output:
 # Database Statistics
 # ===================
-# Path:          /home/user/.peek/db
+# Path:          /home/user/.peek/segments
 # Total logs:    14,382
 # Database size: 238.45 MB
 # Oldest entry:  2026-02-01T10:30:45Z
@@ -354,11 +354,15 @@ time=2026-02-17T10:30:45Z level=ERROR msg="Connection timeout" service=api attem
 
 Default config location: `~/.peek/config.toml`
 
+The default storage directory is `~/.peek/segments`. A new directory starts with an empty history; existing legacy data in `~/.peek/db` is left untouched. Existing explicit `db_path` settings and `--db-path` are honoured, but a non-empty unrecognised store is rejected without conversion or deletion. Set `db_path` to a separate empty directory for this version; keep the earlier binary and its directory if you need to read historical data. There is no automatic migration.
+
+Retention uses event age and a size target, not a hard filesystem quota. Compaction may temporarily require extra space. If space is insufficient, ingestion pauses before acknowledging the pending record; free space on the same filesystem to resume. Stdin stops with an error on a terminal or uncertain write failure rather than silently discarding later input. File collection resumes from its durable checkpoint.
+
 ```toml
 [storage]
 retention_size = "1GB"
 retention_days = 7
-db_path = "~/.peek/db"
+db_path = "~/.peek/segments"
 
 [server]
 port = 8080
@@ -414,7 +418,6 @@ to exclude it (`AND NOT field:"value"`).
 ### Requirements
 
 - Go 1.27.3+
-- BadgerDB v4
 - Gorilla WebSocket
 
 ### Build
@@ -430,7 +433,7 @@ peek/
 ├── cmd/peek/           # Main entry point
 ├── pkg/
 │   ├── parser/         # Log format parsers
-│   ├── storage/        # BadgerDB storage layer
+│   ├── storage/        # Durable compressed segment storage
 │   ├── query/          # Lucene query engine
 │   └── server/         # HTTP server, WebSocket, embedded UI (index.html)
 ├── internal/
@@ -457,7 +460,7 @@ Apache-2.0 - see [LICENSE](LICENSE) for details
 ## Credits
 
 Built with:
-- [BadgerDB](https://github.com/dgraph-io/badger) - Embedded key-value database
+- [klauspost/compress](https://github.com/klauspost/compress) - Zstandard compression
 - [Gorilla WebSocket](https://github.com/gorilla/websocket) - WebSocket library
 - [BurntSushi/toml](https://github.com/BurntSushi/toml) - TOML parser
 

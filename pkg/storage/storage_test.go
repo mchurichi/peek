@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-func TestNewBadgerStorage(t *testing.T) {
+func TestOpenUsesSegmentStorage(t *testing.T) {
 	// Use t.TempDir() for automatic cleanup
 	dbPath := t.TempDir()
 
@@ -15,18 +15,21 @@ func TestNewBadgerStorage(t *testing.T) {
 		RetentionDays: 7,
 	}
 
-	storage, err := NewBadgerStorage(cfg)
+	storage, err := Open(cfg)
 	if err != nil {
-		t.Fatalf("NewBadgerStorage() error = %v", err)
+		t.Fatalf("Open() error = %v", err)
 	}
 	defer storage.Close()
+	if _, ok := storage.(*SegmentStorage); !ok {
+		t.Fatalf("production engine is %T", storage)
+	}
 
-	if storage.db == nil {
-		t.Error("NewBadgerStorage() db is nil")
+	if storage.GetDBPath() != dbPath {
+		t.Errorf("database path %q != %q", storage.GetDBPath(), dbPath)
 	}
 }
 
-func TestBadgerStorage_Store(t *testing.T) {
+func TestSegmentStorage_Store(t *testing.T) {
 	dbPath := t.TempDir()
 
 	cfg := Config{
@@ -35,9 +38,9 @@ func TestBadgerStorage_Store(t *testing.T) {
 		RetentionDays: 7,
 	}
 
-	storage, err := NewBadgerStorage(cfg)
+	storage, err := NewSegmentStorage(cfg)
 	if err != nil {
-		t.Fatalf("NewBadgerStorage() error = %v", err)
+		t.Fatalf("NewSegmentStorage() error = %v", err)
 	}
 	defer storage.Close()
 
@@ -56,7 +59,7 @@ func TestBadgerStorage_Store(t *testing.T) {
 	}
 }
 
-func TestBadgerStorage_Query(t *testing.T) {
+func TestSegmentStorage_Query(t *testing.T) {
 	dbPath := t.TempDir()
 
 	cfg := Config{
@@ -65,9 +68,9 @@ func TestBadgerStorage_Query(t *testing.T) {
 		RetentionDays: 7,
 	}
 
-	storage, err := NewBadgerStorage(cfg)
+	storage, err := NewSegmentStorage(cfg)
 	if err != nil {
-		t.Fatalf("NewBadgerStorage() error = %v", err)
+		t.Fatalf("NewSegmentStorage() error = %v", err)
 	}
 	defer storage.Close()
 
@@ -165,7 +168,7 @@ func TestBadgerStorage_Query(t *testing.T) {
 	}
 }
 
-func TestBadgerStorage_GetStats(t *testing.T) {
+func TestSegmentStorage_GetStats(t *testing.T) {
 	dbPath := t.TempDir()
 
 	cfg := Config{
@@ -174,9 +177,9 @@ func TestBadgerStorage_GetStats(t *testing.T) {
 		RetentionDays: 7,
 	}
 
-	storage, err := NewBadgerStorage(cfg)
+	storage, err := NewSegmentStorage(cfg)
 	if err != nil {
-		t.Fatalf("NewBadgerStorage() error = %v", err)
+		t.Fatalf("NewSegmentStorage() error = %v", err)
 	}
 	defer storage.Close()
 
@@ -250,7 +253,7 @@ func TestBadgerStorage_GetStats(t *testing.T) {
 	}
 }
 
-func TestBadgerStorage_Retention_Time(t *testing.T) {
+func TestSegmentStorage_Retention_Time(t *testing.T) {
 	dbPath := t.TempDir()
 
 	cfg := Config{
@@ -259,9 +262,9 @@ func TestBadgerStorage_Retention_Time(t *testing.T) {
 		RetentionDays: 1, // 1 day retention
 	}
 
-	storage, err := NewBadgerStorage(cfg)
+	storage, err := NewSegmentStorage(cfg)
 	if err != nil {
-		t.Fatalf("NewBadgerStorage() error = %v", err)
+		t.Fatalf("NewSegmentStorage() error = %v", err)
 	}
 	defer storage.Close()
 
@@ -293,7 +296,10 @@ func TestBadgerStorage_Retention_Time(t *testing.T) {
 	}
 
 	// Manually trigger retention
-	if err := storage.enforceRetention(); err != nil {
+	storage.mu.Lock()
+	retentionErr := storage.enforceRetention()
+	storage.mu.Unlock()
+	if err := retentionErr; err != nil {
 		t.Fatalf("enforceRetention() error = %v", err)
 	}
 
@@ -313,7 +319,7 @@ func TestBadgerStorage_Retention_Time(t *testing.T) {
 	}
 }
 
-func TestBadgerStorage_Scan(t *testing.T) {
+func TestSegmentStorage_Scan(t *testing.T) {
 	dbPath := t.TempDir()
 
 	cfg := Config{
@@ -322,9 +328,9 @@ func TestBadgerStorage_Scan(t *testing.T) {
 		RetentionDays: 7,
 	}
 
-	storage, err := NewBadgerStorage(cfg)
+	storage, err := NewSegmentStorage(cfg)
 	if err != nil {
-		t.Fatalf("NewBadgerStorage() error = %v", err)
+		t.Fatalf("NewSegmentStorage() error = %v", err)
 	}
 	defer storage.Close()
 
@@ -372,7 +378,7 @@ func TestBadgerStorage_Scan(t *testing.T) {
 	}
 }
 
-func TestBadgerStorage_EmptyDB(t *testing.T) {
+func TestSegmentStorage_EmptyDB(t *testing.T) {
 	dbPath := t.TempDir()
 
 	cfg := Config{
@@ -381,9 +387,9 @@ func TestBadgerStorage_EmptyDB(t *testing.T) {
 		RetentionDays: 7,
 	}
 
-	storage, err := NewBadgerStorage(cfg)
+	storage, err := NewSegmentStorage(cfg)
 	if err != nil {
-		t.Fatalf("NewBadgerStorage() error = %v", err)
+		t.Fatalf("NewSegmentStorage() error = %v", err)
 	}
 	defer storage.Close()
 
@@ -411,7 +417,7 @@ func TestBadgerStorage_EmptyDB(t *testing.T) {
 	}
 }
 
-func TestBadgerStorage_CompactDatabaseFully_EmptyDB(t *testing.T) {
+func TestSegmentStorage_CompactDatabaseFully_EmptyDB(t *testing.T) {
 	dbPath := t.TempDir()
 
 	cfg := Config{
@@ -420,9 +426,9 @@ func TestBadgerStorage_CompactDatabaseFully_EmptyDB(t *testing.T) {
 		RetentionDays: 7,
 	}
 
-	storage, err := NewBadgerStorage(cfg)
+	storage, err := NewSegmentStorage(cfg)
 	if err != nil {
-		t.Fatalf("NewBadgerStorage() error = %v", err)
+		t.Fatalf("NewSegmentStorage() error = %v", err)
 	}
 	defer storage.Close()
 
@@ -514,7 +520,7 @@ func TestLogEntry_ToJSON_FromJSON(t *testing.T) {
 	}
 }
 
-func TestBadgerStorage_DeleteOlderThan_CleansIndex(t *testing.T) {
+func TestSegmentStorage_DeleteOlderThan_CleansIndex(t *testing.T) {
 	dbPath := t.TempDir()
 
 	cfg := Config{
@@ -523,9 +529,9 @@ func TestBadgerStorage_DeleteOlderThan_CleansIndex(t *testing.T) {
 		RetentionDays: 30,
 	}
 
-	store, err := NewBadgerStorage(cfg)
+	store, err := NewSegmentStorage(cfg)
 	if err != nil {
-		t.Fatalf("NewBadgerStorage() error = %v", err)
+		t.Fatalf("NewSegmentStorage() error = %v", err)
 	}
 	defer store.Close()
 
