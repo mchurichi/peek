@@ -30,7 +30,7 @@ You **MUST** consider the user input before proceeding (if not empty).
    - Evaluate gates (ERROR if violations unjustified)
    - Phase 0: Generate research.md (resolve all NEEDS CLARIFICATION)
    - Phase 1: Generate data-model.md, contracts/, quickstart.md
-   - Phase 1: Update agent context by running the agent script
+   - Phase 1: Review documentation/guidance impact without generating historical agent context
    - Re-evaluate Constitution Check post-design
 
 4. **Stop and report**: Command ends after Phase 2 planning. Report branch, IMPL_PLAN path, and generated artifacts.
@@ -75,14 +75,15 @@ You **MUST** consider the user input before proceeding (if not empty).
    - Examples: public APIs for libraries, command schemas for CLI tools, endpoints for web services, grammars for parsers, UI contracts for applications
    - Skip if project is purely internal (build scripts, one-off tools, etc.)
 
-3. **Agent context update**:
-   - Run `.specify/scripts/bash/update-agent-context.sh opencode`
-   - These scripts detect which AI agent is in use
-   - Update the appropriate agent-specific context file
-   - Add only new technology from current plan
-   - Preserve manual additions between markers
+3. **Documentation and agent context review**:
+   - Review the current guidance listed in `AGENTS.md` and the Constitution Check.
+   - Record affected files and necessary updates in the plan; implement changes
+     alongside verified behaviour, not speculative design.
+   - Preserve curated `AGENTS.md`; do not run the generic context generator
+     that appends branch history and duplicated technology lists.
+   - If no guidance changes are needed, record the reason.
 
-**Output**: data-model.md, /contracts/*, quickstart.md, agent-specific file
+**Output**: data-model.md, /contracts/*, quickstart.md and documented guidance impact
 
 ## Key rules
 

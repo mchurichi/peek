@@ -11,6 +11,8 @@ description: "Task list template for feature implementation"
 **Tests**: Include the verification work required by the specification and the
 constitution. UI changes MUST include Playwright E2E coverage, and every
 feature MUST list the `mise exec -- ...` commands used for verification.
+Include a final documentation review task for every change, naming affected
+files or recording why no update is needed.
 
 **Organization**: Tasks are grouped by user story to enable independent implementation and testing of each story.
 
@@ -80,8 +82,8 @@ Examples of foundational tasks (adjust based on your project):
       stories
 - [ ] T008 Configure error handling, logging, or compatibility guards needed
       across packages
-- [ ] T009 Record required docs, AGENTS, or release-automation updates if the
-      feature changes repo-level behavior
+- [ ] T009 Record affected docs, agent instructions, Spec Kit templates,
+      CLI/config examples and release considerations (or explain N/A)
 
 **Checkpoint**: Foundation ready - user story implementation can now begin in parallel
 
@@ -180,11 +182,15 @@ Examples of foundational tasks (adjust based on your project):
 
 **Purpose**: Improvements that affect multiple user stories
 
-- [ ] TXXX [P] Documentation updates in `README.md` or `docs/README.md`
+- [ ] TXXX Review all applicable documentation against implementation:
+      `README.md`, `docs/README.md`, `AGENTS.md`, scoped agent instructions,
+      Spec Kit constitution/templates, CLI/config examples and any other
+      affected guidance. Update in the same PR or record why no change is needed.
 - [ ] TXXX Code cleanup and refactoring
 - [ ] TXXX Performance optimization across all stories
 - [ ] TXXX [P] Additional Go or Playwright coverage required by the constitution
-- [ ] TXXX Update `AGENTS.md` when repo conventions or critical rules change
+- [ ] TXXX Complete the PR documentation checklist with updated file paths
+      or an explicit N/A reason; preserve current-only durable guidance
 - [ ] TXXX Review release-label and release-automation implications in `.github/`
 - [ ] TXXX Run and record the final `mise exec -- ...` validation commands
 
