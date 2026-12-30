@@ -1,4 +1,4 @@
-name: "Experiment 102: current segment engine paired check"
+name: "Experiment 102: retention and viewer check"
 on:
   pull_request:
     branches: [main]
@@ -30,6 +30,11 @@ jobs:
           ref: ad7c540b6ef6d883df8c27cfd16f8a1e2f6e6525
           path: candidate
           persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: harness
+          persist-credentials: false
       - uses: actions/setup-go@v7
         with:
           go-version-file: candidate/go.mod
@@ -55,47 +60,23 @@ jobs:
           sha256sum "$root"/peek-*
           cores=$(python3 -c 'import os; print(",".join(map(str,sorted(os.sched_getaffinity(0))[:2])))')
           echo "PAIRED_CPUS=$cores" >> "$GITHUB_ENV"
-      - name: Headless 100k logs (3 AA, 5 AB)
-        timeout-minutes: 12
-        run: |
-          set -euo pipefail
-          root="$RUNNER_TEMP/peek-paired"
-          taskset -c "$PAIRED_CPUS" python3 -B candidate/scripts/benchmarks/adaptive-batch-controlled.py --root "$root" --base "$root/peek-baseline" adaptive="$root/peek-candidate" --records 100000 --queries 0 --aa 3 --pairs 5 |
-            tee "$root/headless.jsonl" |
-            python3 -u -c 'import json,sys; [print("PAIR_RESULT_HEADLESS "+json.dumps({k:v for k,v in json.loads(l).items() if k!="raw_queries"}),flush=True) for l in sys.stdin]'
-          test "$(wc -l < "$root/headless.jsonl")" -eq 19
-          sha256sum "$root/headless.jsonl"
-      - name: Simultaneous query load 100k logs (3 AA, 5 AB, 24 fixed offers)
-        if: always() && steps.build.conclusion == 'success'
-        timeout-minutes: 12
-        run: |
-          set -euo pipefail
-          root="$RUNNER_TEMP/peek-paired"
-          taskset -c "$PAIRED_CPUS" python3 -B candidate/scripts/benchmarks/adaptive-batch-controlled.py --root "$root" --base "$root/peek-baseline" adaptive="$root/peek-candidate" --records 100000 --queries 24 --interval .025 --aa 3 --pairs 5 |
-            tee "$root/stress.jsonl" |
-            python3 -u -c 'import json,sys; [print("PAIR_RESULT_STRESS "+json.dumps({k:v for k,v in json.loads(l).items() if k!="raw_queries"}),flush=True) for l in sys.stdin]'
-          test "$(wc -l < "$root/stress.jsonl")" -eq 19
-          sha256sum "$root/stress.jsonl"
-      - name: Restart and live delivery oracle
-        if: always() && steps.build.conclusion == 'success'
-        timeout-minutes: 6
+      - name: On-compaction viewer arrivals and active delivery (3 paired trials)
+        timeout-minutes: 20
         run: |
           set -euo pipefail
           root="$RUNNER_TEMP/peek-paired"
           python3 -m venv "$root/recovery-venv"
           "$root/recovery-venv/bin/pip" install websockets==15.0.1
-          taskset -c "$PAIRED_CPUS" "$root/recovery-venv/bin/python" -B candidate/scripts/benchmarks/adaptive-batch-recovery.py --root "$root" --base "$root/peek-baseline" --variant "$root/peek-candidate" --pairs 1 |
-            tee "$root/recovery.jsonl" |
-            sed 's/^/RECOVERY_RESULT /'
-          test "$(wc -l < "$root/recovery.jsonl")" -eq 14
+          cp candidate/scripts/benchmarks/adaptive-helpers.py harness/scripts/benchmarks/adaptive-helpers.py
+          taskset -c "$PAIRED_CPUS" "$root/recovery-venv/bin/python" -B harness/scripts/benchmarks/adaptive-retention-viewers.py --root "$root" --base "$root/peek-baseline" --variant "$root/peek-candidate" --pairs 3 --records 20000 |
+            tee "$root/retention-viewers.jsonl" |
+            sed 's/^/RETENTION_RESULT /'
+          test "$(wc -l < "$root/retention-viewers.jsonl")" -eq 12
       - name: Keep raw benchmark evidence
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: segment-adaptive-paired-raw
-          path: |
-            ${{ runner.temp }}/peek-paired/headless.jsonl
-            ${{ runner.temp }}/peek-paired/stress.jsonl
-            ${{ runner.temp }}/peek-paired/recovery.jsonl
+          name: segment-adaptive-retention-raw
+          path: ${{ runner.temp }}/peek-paired/retention-viewers.jsonl
           retention-days: 30
           if-no-files-found: warn
