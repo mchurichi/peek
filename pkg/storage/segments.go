@@ -83,10 +83,7 @@ func newSegmentStorageWithProbe(cfg Config, target int64, probe func(string) (in
 		return nil, errors.New("segment target too small")
 	}
 	root := expandPath(cfg.DBPath)
-	if err := os.MkdirAll(root, 0700); err != nil {
-		return nil, err
-	}
-	if err := syncSegmentDir(filepath.Dir(root)); err != nil {
+	if err := ensureSegmentRoot(root, syncSegmentDir); err != nil {
 		return nil, err
 	}
 	// Reject a non-segment store before writing even the lock file.
@@ -148,6 +145,45 @@ func newSegmentStorageWithProbe(cfg Config, target int64, probe func(string) (in
 		}
 	})
 	return s, nil
+}
+
+// If the default home store or a nested explicit directory is new, sync
+// every newly-created directory entry up to the pre-existing ancestor.
+// Syncing only the immediate parent would leave a new ~/.peek directory's
+// own entry unpersisted on Unix. Windows retains its documented directory
+// metadata limitations.
+func ensureSegmentRoot(root string, syncDir func(string) error) error {
+	if root == "" {
+		return errors.New("empty segment database path")
+	}
+	root = filepath.Clean(root)
+	var missing []string
+	for p := root; ; p = filepath.Dir(p) {
+		info, err := os.Stat(p)
+		if err == nil {
+			if !info.IsDir() {
+				return fmt.Errorf("segment database ancestor is not a directory: %s", p)
+			}
+			break
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		missing = append(missing, p)
+		if filepath.Dir(p) == p {
+			return err
+		}
+	}
+	if err := os.MkdirAll(root, 0700); err != nil {
+		return err
+	}
+	// Deepest parent first, then sync its own entry in the next ancestor.
+	for _, p := range missing {
+		if err := syncDir(filepath.Dir(p)); err != nil {
+			return fmt.Errorf("sync new storage directory entry: %w", err)
+		}
+	}
+	return nil
 }
 
 type generationDir struct {
@@ -943,7 +979,11 @@ func (s *SegmentStorage) Sync() error {
 	if err := s.available(); err != nil {
 		return err
 	}
-	return s.active.Sync()
+	if err := s.active.Sync(); err != nil {
+		s.broken = err
+		return fmt.Errorf("segment sync uncertain; reopen database: %w", err)
+	}
+	return nil
 }
 func (s *SegmentStorage) closeResources() error {
 	var result error

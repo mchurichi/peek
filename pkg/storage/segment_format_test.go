@@ -7,6 +7,7 @@ import (
 	"hash/crc32"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -685,4 +686,49 @@ func TestSegmentIntegrityPoisonPrecedesQueuedWriter(t *testing.T) {
 	if !bytes.Equal(cp, []byte("one")) {
 		t.Fatal("queued writer advanced checkpoint")
 	}
+}
+
+func TestSegmentNewNestedRootSyncsAllNewParentEntries(t *testing.T) {
+	parent := t.TempDir()
+	root := filepath.Join(parent, "new-home", "new-peek", "segments")
+	var synced []string
+	if err := ensureSegmentRoot(root, func(p string) error { synced = append(synced, p); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{filepath.Join(parent, "new-home", "new-peek"), filepath.Join(parent, "new-home"), parent}
+	if !reflect.DeepEqual(synced, want) {
+		t.Fatalf("synced directories %v want %v", synced, want)
+	}
+	if _, err := os.Stat(root); err != nil {
+		t.Fatal(err)
+	}
+	synced = nil
+	if err := ensureSegmentRoot(root, func(p string) error { synced = append(synced, p); return nil }); err != nil || len(synced) != 0 {
+		t.Fatalf("existing root needlessly recreated/synced: %v %v", synced, err)
+	}
+}
+
+func TestSegmentExplicitSyncFailureRequiresReopen(t *testing.T) {
+	root := t.TempDir()
+	s := openSegmentTest(t, root, 600)
+	now := time.Now()
+	if err := s.Store(segmentTestEntry("acked", now, "INFO")); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	if err := s.active.Close(); err != nil {
+		s.mu.Unlock()
+		t.Fatal(err)
+	}
+	s.mu.Unlock()
+	if err := s.Sync(); err == nil {
+		t.Fatal("expected ambiguous sync failure")
+	}
+	if err := s.Store(segmentTestEntry("must-not-ack", now.Add(time.Second), "INFO")); err == nil {
+		t.Fatal("accepted write behind sync failure")
+	}
+	_ = s.Close() // the test deliberately closed the active descriptor
+	s = openSegmentTest(t, root, 600)
+	defer s.Close()
+	segmentIDs(t, s, "acked")
 }

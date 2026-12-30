@@ -333,6 +333,10 @@ purge_default_segments() (
   command -v flock >/dev/null 2>&1 || fail "cannot safely purge storage without flock; install it and retry"
   exec 9<"${segment_dir}/SEGMENTS_LOCK" || fail "cannot open the segment storage lock"
   flock -n -x 9 || fail "default segment storage is locked; stop Peek and retry"
+  # Another purge may have removed this lock while we were opening it.
+  [ ! -L "${segment_dir}/SEGMENTS_LOCK" ] &&
+    [ "${segment_dir}/SEGMENTS_LOCK" -ef /proc/self/fd/9 ] ||
+    fail "default segment storage changed while locking; retry"
   found_ready=0
   for entry in "${segment_dir}"/* "${segment_dir}"/.[!.]* "${segment_dir}"/..?*; do
     if [ ! -e "${entry}" ] && [ ! -L "${entry}" ]; then
@@ -416,7 +420,49 @@ purge_default_segments() (
     log "Keeping storage without a recognised READY marker at ${segment_dir}"
     return 0
   fi
-  rm -rf "${segment_dir}"
+  # Never unlink the lock in the live pathname first: another collector
+  # could create a fresh lock and write to that same directory during rm.
+  # Move the entire store atomically into a private sibling directory while
+  # retaining its lock. Only the moved store may be deleted.
+  command -v mountpoint >/dev/null 2>&1 ||
+    fail "cannot safely purge without mountpoint"
+  for check_path in "${segment_dir}" "${segment_dir}"/gen-* "${segment_dir}"/retired-*; do
+    [ -d "${check_path}" ] || continue
+    if mountpoint -q -- "${check_path}"; then
+      fail "refusing purge of mounted storage at ${check_path}"
+    else
+      [ "$?" -eq 32 ] || fail "cannot verify mount status of ${check_path}"
+    fi
+  done
+  store_device="$(stat -c %d -- "${segment_dir}")" ||
+    fail "cannot identify storage filesystem"
+  parent_device="$(stat -c %d -- "${segment_dir%/*}")" ||
+    fail "cannot identify parent filesystem"
+  [ "${store_device}" = "${parent_device}" ] ||
+    fail "cannot safely move storage across filesystems"
+  [ ! -L "${segment_dir}/SEGMENTS_LOCK" ] &&
+    [ "${segment_dir}/SEGMENTS_LOCK" -ef /proc/self/fd/9 ] ||
+    fail "default segment storage changed during validation; retry"
+  purge_stage="$(mktemp -d "${segment_dir%/*}/.segments-purge.XXXXXXXXXX")" ||
+    fail "cannot create private purge directory"
+  if mv --help 2>/dev/null | grep -q -- '--no-copy'; then
+    if ! mv --no-copy -T -- "${segment_dir}" "${purge_stage}/store"; then
+      rmdir "${purge_stage}" 2>/dev/null || true
+      fail "cannot atomically move default storage; original data has not been deleted"
+    fi
+  elif command -v python3 >/dev/null 2>&1; then
+    # Older coreutils mv can fall back to a copy and delete. os.rename
+    # instead makes the same atomic rename syscall, without copying.
+    if ! python3 -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "${segment_dir}" "${purge_stage}/store"; then
+      rmdir "${purge_stage}" 2>/dev/null || true
+      fail "cannot atomically move default storage; original data has not been deleted"
+    fi
+  else
+    rmdir "${purge_stage}" 2>/dev/null || true
+    fail "safe atomic purge requires mv --no-copy or python3"
+  fi
+  rm -rf --one-file-system -- "${purge_stage}" ||
+    fail "cannot finish deleting moved storage at ${purge_stage}"
 )
 
 uninstall_binary() {

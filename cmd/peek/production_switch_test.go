@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -168,5 +169,136 @@ func TestInstallerPurgeKeepsLegacyAndCustomData(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, "config.toml")); err != nil {
 		t.Fatalf("active store failure removed config: %v", err)
+	}
+}
+
+// Simulate a collector starting immediately after the atomic rename, while
+// purge still holds the original store lock and has yet to delete its data.
+func TestInstallerPurgeLeavesReplacementStoreUntouched(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("installer supports Linux only")
+	}
+	realRM, err := exec.LookPath("rm")
+	if err != nil {
+		t.Skip("rm unavailable")
+	}
+	for _, name := range []string{"flock", "cmp", "mountpoint", "stat", "mktemp"} {
+		if _, err := exec.LookPath(name); err != nil {
+			t.Skipf("%s unavailable", name)
+		}
+	}
+	home := t.TempDir()
+	root := filepath.Join(home, ".peek")
+	store := filepath.Join(root, "segments")
+	bin := filepath.Join(home, "bin")
+	gen := filepath.Join(store, "gen-00000000000000000001")
+	if err := os.MkdirAll(gen, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for path, data := range map[string]string{
+		filepath.Join(store, "SEGMENTS_LOCK"):              "",
+		filepath.Join(gen, "READY"):                        "PEEK-SEGMENTS-V2\n",
+		filepath.Join(gen, "seg-00000000000000000001.dat"): "old data",
+	} {
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Intercept only the moved-store deletion. This also rejects any
+	// regression to rm -rf at the original pathname.
+	if err := os.MkdirAll(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	shim := `#!/bin/sh
+set -eu
+for path in "$@"; do
+  case "$path" in
+    "$HOME"/.peek/segments) exit 91 ;;
+    "$HOME"/.peek/.segments-purge.*)
+      test ! -e "$HOME/.peek/segments"
+      test -f "$path/store/gen-00000000000000000001/READY"
+      mkdir -p "$HOME/.peek/segments/gen-00000000000000000001"
+      touch "$HOME/.peek/segments/SEGMENTS_LOCK"
+      printf 'PEEK-SEGMENTS-V2\n' > "$HOME/.peek/segments/gen-00000000000000000001/READY"
+      printf 'replacement data' > "$HOME/.peek/segments/gen-00000000000000000001/seg-00000000000000000001.dat"
+      ;;
+  esac
+done
+exec "$REAL_RM" "$@"
+`
+	if err := os.WriteFile(filepath.Join(bin, "rm"), []byte(shim), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("REAL_RM", realRM)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cmd := exec.Command("sh", "../../scripts/get-peek.sh", "uninstall", "--install-dir", bin, "--purge", "--force")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("purge failed: %v\n%s", err, out)
+	}
+	if got, err := os.ReadFile(filepath.Join(gen, "seg-00000000000000000001.dat")); err != nil || string(got) != "replacement data" {
+		t.Fatalf("replacement store changed: %q %v", got, err)
+	}
+	if stages, err := filepath.Glob(filepath.Join(root, ".segments-purge.*")); err != nil || len(stages) != 0 {
+		t.Fatalf("old staged store not deleted: %v %v", stages, err)
+	}
+}
+
+// The second purge can have opened the old inode before the first purge
+// moves it aside. Acquiring that inode's lock does not authorise deleting
+// the replacement store at the original pathname.
+func TestInstallerPurgeRejectsStaleLockDescriptor(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("installer supports Linux only")
+	}
+	realFlock, err := exec.LookPath("flock")
+	if err != nil {
+		t.Skip("flock unavailable")
+	}
+	home := t.TempDir()
+	root := filepath.Join(home, ".peek")
+	store := filepath.Join(root, "segments")
+	gen := filepath.Join(store, "gen-00000000000000000001")
+	bin := filepath.Join(home, "bin")
+	for _, dir := range []string{gen, bin} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for path, data := range map[string]string{
+		filepath.Join(store, "SEGMENTS_LOCK"): "",
+		filepath.Join(gen, "READY"):           "PEEK-SEGMENTS-V2\n",
+		filepath.Join(root, "config.toml"):    "config data",
+	} {
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	shim := `#!/bin/sh
+set -eu
+mv "$HOME/.peek/segments" "$HOME/.peek/old-store"
+mkdir -p "$HOME/.peek/segments/gen-00000000000000000001"
+touch "$HOME/.peek/segments/SEGMENTS_LOCK"
+printf 'PEEK-SEGMENTS-V2\n' > "$HOME/.peek/segments/gen-00000000000000000001/READY"
+printf 'replacement data' > "$HOME/.peek/segments/gen-00000000000000000001/seg-00000000000000000001.dat"
+exec "$REAL_FLOCK" "$@"
+`
+	if err := os.WriteFile(filepath.Join(bin, "flock"), []byte(shim), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("REAL_FLOCK", realFlock)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cmd := exec.Command("sh", "../../scripts/get-peek.sh", "uninstall", "--install-dir", bin, "--purge", "--force")
+	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "changed while locking") {
+		t.Fatalf("stale lock purge did not reject new store: %v\n%s", err, out)
+	}
+	for path, want := range map[string]string{
+		filepath.Join(gen, "seg-00000000000000000001.dat"): "replacement data",
+		filepath.Join(root, "config.toml"):                 "config data",
+	} {
+		if got, err := os.ReadFile(path); err != nil || string(got) != want {
+			t.Fatalf("stale lock purge changed %s: %q %v", path, got, err)
+		}
 	}
 }
