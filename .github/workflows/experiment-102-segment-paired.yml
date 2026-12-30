@@ -1,0 +1,101 @@
+name: "Experiment 102: current segment engine paired check"
+on:
+  pull_request:
+    branches: [main]
+    types: [synchronize]
+permissions:
+  contents: read
+jobs:
+  paired:
+    if: github.event.pull_request.number == 123 && github.event.pull_request.head.repo.full_name == 'mchurichi/peek'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      BASE_SHA: 111e3e27961d5fb493ddcb923e908e834fc62e60
+      CANDIDATE_SHA: ad7c540b6ef6d883df8c27cfd16f8a1e2f6e6525
+      CGO_ENABLED: '0'
+      GOMAXPROCS: '2'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: 111e3e27961d5fb493ddcb923e908e834fc62e60
+          path: baseline
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: ad7c540b6ef6d883df8c27cfd16f8a1e2f6e6525
+          path: candidate
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: candidate/go.mod
+          cache: false
+      - name: Build and record environment
+        id: build
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/peek-paired"
+          mkdir -p "$root"
+          test "$(git -C baseline rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE_SHA"
+          go version
+          python3 --version
+          uname -a
+          grep -m1 'model name' /proc/cpuinfo
+          nproc
+          grep Cpus_allowed_list /proc/self/status
+          findmnt -T "$root" -o SOURCE,FSTYPE,TARGET
+          test "$(findmnt -n -T "$root" -o SOURCE | cut -c1-5)" = "/dev/"
+          (cd baseline && go build -trimpath -buildvcs=false -o "$root/peek-baseline" ./cmd/peek)
+          (cd candidate && go build -trimpath -buildvcs=false -o "$root/peek-candidate" ./cmd/peek)
+          sha256sum "$root"/peek-*
+          cores=$(python3 -c 'import os; print(",".join(map(str,sorted(os.sched_getaffinity(0))[:2])))')
+          echo "PAIRED_CPUS=$cores" >> "$GITHUB_ENV"
+      - name: Headless 100k logs (3 AA, 5 AB)
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/peek-paired"
+          taskset -c "$PAIRED_CPUS" python3 -B candidate/scripts/benchmarks/adaptive-batch-controlled.py --root "$root" --base "$root/peek-baseline" adaptive="$root/peek-candidate" --records 100000 --queries 0 --aa 3 --pairs 5 |
+            tee "$root/headless.jsonl" |
+            python3 -u -c 'import json,sys; [print("PAIR_RESULT_HEADLESS "+json.dumps({k:v for k,v in json.loads(l).items() if k!="raw_queries"}),flush=True) for l in sys.stdin]'
+          test "$(wc -l < "$root/headless.jsonl")" -eq 19
+          sha256sum "$root/headless.jsonl"
+      - name: Simultaneous query load 100k logs (3 AA, 5 AB, 24 fixed offers)
+        if: always() && steps.build.conclusion == 'success'
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/peek-paired"
+          taskset -c "$PAIRED_CPUS" python3 -B candidate/scripts/benchmarks/adaptive-batch-controlled.py --root "$root" --base "$root/peek-baseline" adaptive="$root/peek-candidate" --records 100000 --queries 24 --interval .025 --aa 3 --pairs 5 |
+            tee "$root/stress.jsonl" |
+            python3 -u -c 'import json,sys; [print("PAIR_RESULT_STRESS "+json.dumps({k:v for k,v in json.loads(l).items() if k!="raw_queries"}),flush=True) for l in sys.stdin]'
+          test "$(wc -l < "$root/stress.jsonl")" -eq 19
+          sha256sum "$root/stress.jsonl"
+      - name: Restart and live delivery oracle
+        if: always() && steps.build.conclusion == 'success'
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/peek-paired"
+          python3 -m venv "$root/recovery-venv"
+          "$root/recovery-venv/bin/pip" install websockets==15.0.1
+          taskset -c "$PAIRED_CPUS" "$root/recovery-venv/bin/python" -B candidate/scripts/benchmarks/adaptive-batch-recovery.py --root "$root" --base "$root/peek-baseline" --variant "$root/peek-candidate" --pairs 1 |
+            tee "$root/recovery.jsonl" |
+            sed 's/^/RECOVERY_RESULT /'
+          test "$(wc -l < "$root/recovery.jsonl")" -eq 14
+      - name: Keep raw benchmark evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: segment-adaptive-paired-raw
+          path: |
+            ${{ runner.temp }}/peek-paired/headless.jsonl
+            ${{ runner.temp }}/peek-paired/stress.jsonl
+            ${{ runner.temp }}/peek-paired/recovery.jsonl
+          retention-days: 30
+          if-no-files-found: warn
