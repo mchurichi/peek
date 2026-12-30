@@ -17,14 +17,22 @@
   the iteration process.
 -->
 
-**Language/Version**: Go 1.24+ with embedded HTML/CSS/JS in `pkg/server/index.html`  
-**Primary Dependencies**: BadgerDB, Gorilla WebSocket, BurntSushi/toml, VanJS, Playwright (when UI is affected)  
-**Storage**: BadgerDB at `~/.peek/db` (unless the feature explicitly changes storage behavior)  
-**Testing**: `mise exec -- go test ./...`, `mise exec -- go vet ./...`, and `mise exec -- npm run test:e2e` or focused Playwright specs for UI changes  
-**Target Platform**: Local CLI workflows with an embedded browser UI  
-**Project Type**: Single-binary Go CLI plus embedded web UI  
-**Performance Goals**: Preserve interactive local log browsing and existing performance expectations documented in `docs/README.md`  
-**Constraints**: Preserve `//go:embed` delivery, zero-build UI, immutable VanJS state, CSS Grid log table, and `log:{timestamp_nano}:{id}` keys unless a justified migration is planned  
+**Language/Version**: Go version pinned in `go.mod` and `mise.toml`, with embedded HTML/CSS/JS in `pkg/server/index.html`
+
+**Primary Dependencies**: Direct Go modules in `go.mod` (including klauspost/compress, Gorilla WebSocket, BurntSushi/toml, x/sys); bundled VanJS; Playwright for UI testing (Node pinned in `mise.toml`)
+
+**Storage**: Versioned compressed append-only segment store at `~/.peek/segments` by default; see `docs/README.md#storage` for format, recovery and compatibility
+
+**Testing**: `mise exec -- go test ./...`, `mise exec -- go vet ./...`, and `mise exec -- npm run test:e2e` or focused Playwright specs for UI changes
+
+**Target Platform**: Local CLI workflows with an embedded browser UI
+
+**Project Type**: Single-binary Go CLI plus embedded web UI
+
+**Performance Goals**: Preserve interactive local log browsing and existing performance expectations documented in `docs/README.md`
+
+**Constraints**: Preserve `//go:embed` delivery, zero-build UI, immutable VanJS state, CSS Grid log table, stable log identity, atomic file checkpoints and validated versioned segment integrity. Document any compatibility change and how existing data is preserved.
+
 **Scale/Scope**: Local-first log ingestion, storage, query, and UI flows across `cmd/`, `internal/`, `pkg/`, `e2e/`, `scripts/`, and docs
 
 ## Constitution Check
@@ -35,16 +43,19 @@
   embedded UI model, avoids introducing a frontend build step, and keeps
   runtime UI dependencies bundled with the binary.
 - `Storage and Query Compatibility`: Identify whether parsing, query semantics,
-  `Filter` implementations, or the `log:{timestamp_nano}:{id}` key format are
-  affected. If yes, document compatibility or a migration plan.
+  `Filter` implementations, timestamp/ID identity, atomic checkpoints, frame
+  integrity or generation recovery are affected. If yes, document compatibility,
+  verification, and migration or separate fresh-store/data-preservation strategy.
 - `Embedded UI Invariants`: If `pkg/server/index.html` changes, confirm the log
   grid remains CSS Grid based, VanJS state updates stay immutable, and critical
   interactions such as scroll preservation remain covered.
 - `Repo-Native Verification`: List the exact `mise exec -- ...` validation
   commands that will run. UI changes MUST include Playwright coverage.
-- `Documentation and Release Discipline`: Identify required updates to
-  `README.md`, `docs/README.md`, `AGENTS.md`, and any release-label or
-  Conventional Commit expectations impacted by the work.
+- `Documentation and Release Discipline`: Review user/developer docs, AGENTS
+  and scoped instructions, Spec Kit constitution/templates and applicable
+  CLI/config examples, plus any other affected guidance. Name files to update
+  or explain why none need updating; review again before the PR. Record
+  release-label and Conventional Commit expectations.
 
 ## Project Structure
 
@@ -71,9 +82,11 @@ specs/[###-feature]/
 ```text
 cmd/peek/                # CLI entry point and command routing
 internal/config/         # Config loading and defaults
+internal/follow/         # File reconciliation, framing and recovery
+internal/ingest/         # Shared ingestion and post-commit publication
 pkg/parser/              # Log parsing and detection
 pkg/query/               # Lucene query parsing and filters
-pkg/storage/             # BadgerDB storage and retention
+pkg/storage/             # Compressed segments, query, recovery and retention
 pkg/server/              # HTTP server, WebSocket, embedded UI
 e2e/                     # Playwright end-to-end coverage and helpers
 scripts/                 # Installer and support scripts

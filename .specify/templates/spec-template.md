@@ -83,12 +83,14 @@
   local-first model. Call out any `//go:embed`, asset, or runtime dependency
   changes.
 - **Data/Query Impact**: State whether parsing behavior, query semantics,
-  `Filter` implementations, or Badger key assumptions change.
+  `Filter` implementations, stable log identity, atomic file checkpoints,
+  versioned segment format, recovery or compatibility change.
 - **UI Impact**: If `pkg/server/index.html` changes, list the interaction
   invariants affected and the Playwright coverage needed.
-- **Docs & Release Impact**: Identify required updates to `README.md`,
-  `docs/README.md`, `AGENTS.md`, and any release-label or Conventional Commit
-  expectations the work introduces.
+- **Docs & Release Impact**: Review `README.md`, `docs/README.md`, `AGENTS.md`,
+  scoped instructions, Spec Kit constitution/templates, CLI/config examples
+  and other affected documentation. Identify necessary updates or explain why
+  none apply, and note release-label and Conventional Commit expectations.
 
 <!--
   ACTION REQUIRED: The content in this section represents placeholders.

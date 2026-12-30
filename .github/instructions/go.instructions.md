@@ -81,7 +81,7 @@ These instructions follow [Effective Go](https://go.dev/doc/effective_go) and id
 - Prefer channels for coordination; use mutexes only for simple shared counters or state where channels are overkill
 - "Do not communicate by sharing memory; instead, share memory by communicating"
 - Use the existing `sync.RWMutex` for shared storage lifecycle and counters; use synced frame transactions for atomic data updates.
-- Keep lock ownership explicit and consistent with existing storage lifecycle rules. Avoid holding locks over long scans when a safe database reference can be copied first.
+- Keep lock ownership explicit. Bound concurrent decoders before taking the generation read lock; scans hold a consistent snapshot so compaction cannot retire files being read. Do not release the lock around frame reads without an equivalent generation-lifetime guarantee.
 - WebSocket broadcast uses a channel-based worker, not direct writes from handlers
 - Use buffered channels as semaphores to limit concurrency
 - Launch goroutines only when the caller has a way to observe completion (channel, `sync.WaitGroup`, or context)

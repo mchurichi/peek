@@ -31,7 +31,7 @@ local files → internal/follow ──────┴→ internal/ingest → seg
 
 ### State and persistence
 
-A concrete absolute path identifies one source in the selected database. A source has a single JSON snapshot under `follow:v1:<path>`. The first generation owns the active path. The snapshot also contains draining and recently retired generations, baseline archive exclusions, gap history and counters. File IDs come from the opened object (Unix device/inode or Windows volume serial/file index). Windows opens permit read, write and delete sharing. Each logical generation has a separate random ID, including after a truncate or reset.
+A concrete absolute path identifies one source in the selected database. A source has a single JSON snapshot in a typed source-checkpoint record indexed by its absolute path. The first generation owns the active path. The snapshot also contains draining and recently retired generations, baseline archive exclusions, gap history and counters. File IDs come from the opened object (Unix device/inode or Windows volume serial/file index). Windows opens permit read, write and delete sharing. Each logical generation has a separate random ID, including after a truncate or reset.
 
 | State | Meaning |
 |---|---|
@@ -53,7 +53,7 @@ The read cursor can run ahead of the committed position. Framing uses byte offse
 | After commit, before WebSocket delivery | Query retained records or reconnect |
 | During a generation transition | Recover either the previous snapshot or the complete transition |
 
-The embedded UI gets direct post-commit updates. Slow clients reconnect and refresh. Live delivery is best effort. Queries, retention, database cleaning and field discovery only scan log keys. Database size reporting still includes checkpoint metadata. Resetting one exact path removes its entire snapshot without deleting logs.
+The embedded UI gets direct post-commit updates. Slow clients reconnect and refresh. Live delivery is best effort. Queries, retention, database cleaning and field discovery operate on the live log-record index, not source checkpoints. Database size reporting still includes checkpoint metadata. Resetting one exact path removes its entire snapshot without deleting logs.
 
 ### Discovery and gaps
 
@@ -332,7 +332,7 @@ The [main GitHub ruleset](https://github.com/mchurichi/peek/rules/12946591) is a
 
 The check source is restricted to the GitHub Actions integration (ID 15368); a similarly named check from another integration cannot satisfy the rule. No minimum approving-review count is imposed for this personal repository. Deletion and non-fast-forward updates to main are prohibited. CodeQL and benchmark jobs are not required status contexts under this ruleset; continue to inspect their results and do not ignore genuine failures. Keep the named required check contexts stable or deliberately coordinate any workflow rename with the repository ruleset.
 
-Before starting new Peek implementation, bug fixes, CI or documentation changes, open or identify an issue with explicit acceptance criteria. Link the PR to its issue using GitHub's closing keywords and verify those criteria before merge. Review the documentation and agent instructions for every PR; update affected files in the same PR, or explicitly note why no documentation change is needed.
+Before starting new Peek implementation, bug fixes, CI or documentation changes, open or identify an issue with explicit acceptance criteria. Link the PR to its issue using GitHub's closing keywords and verify those criteria before merge. Review the documentation and agent instructions for every PR using the checklist in [the PR template](../.github/pull_request_template.md). Compare current behaviour with `README.md`, this developer guide, `AGENTS.md`, applicable scoped/agent guidance, the [Spec Kit constitution](../.specify/memory/constitution.md) and templates, CLI/config examples and any other affected docs. Update affected files in the same PR or explicitly record why no update is needed. Do not edit unaffected files solely to satisfy the checklist; keep history and experiment evidence in issues and PRs.
 
 ## Release Automation
 

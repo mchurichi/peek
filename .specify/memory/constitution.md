@@ -1,22 +1,23 @@
 <!--
 Sync Impact Report
-Version change: unratified template -> 1.0.0
+Version change: 1.0.0 -> 2.0.0 (MAJOR: removes the obsolete storage-key mandate)
 Modified principles:
-- Template Principle 1 -> I. Single-Binary Local-First Delivery
-- Template Principle 2 -> II. Storage and Query Compatibility
-- Template Principle 3 -> III. Embedded UI Invariants
-- Template Principle 4 -> IV. Repo-Native Verification
-- Template Principle 5 -> V. Documentation and Release Discipline
-Added sections:
-- Implementation Guardrails
-- Delivery Workflow & Quality Gates
-Removed sections:
-- None
-Templates requiring updates:
-- ✅ `.specify/memory/constitution.md`
+- II. Storage and Query Compatibility: protect record identity, checkpoint
+  atomicity and versioned segment integrity rather than a backend-specific key.
+- V. Documentation and Release Discipline: require explicit documentation
+  review for every change, with affected files updated or an explained N/A.
+Added/removed sections: None
+Synced:
 - ✅ `.specify/templates/plan-template.md`
 - ✅ `.specify/templates/spec-template.md`
 - ✅ `.specify/templates/tasks-template.md`
+- ✅ `.opencode/command/speckit.plan.md`
+- ✅ `.opencode/command/speckit.implement.md`
+- ✅ `AGENTS.md`, `docs/README.md`, `.github/pull_request_template.md`
+- ✅ `.github/instructions/go.instructions.md`
+Reviewed unchanged: remaining generic templates and scoped instructions.
+Validation: current source and toolchain comparison, documentation links and
+PR review checklist.
 Follow-up TODOs:
 - None
 -->
@@ -34,13 +35,18 @@ dependencies bundled with the binary. Rationale: the product promise in
 stdin and serves its own dashboard without external services.
 
 ### II. Storage and Query Compatibility
-Changes to parsing, querying, or storage MUST preserve the current contracts
-unless an explicit migration plan is documented in the feature plan. New query
-behavior MUST continue to flow through `Filter.Match(*LogEntry) bool`, and
-storage changes MUST preserve the `log:{timestamp_nano}:{id}` key format or
-document the migration and verification steps required to replace it.
-Rationale: time-range access and cross-package interoperability depend on these
-invariants.
+Changes to parsing, querying, or storage MUST preserve the documented contracts,
+including stable timestamp/ID identity, query semantics, and atomic persistence
+of accepted file records and their source checkpoints. New query behavior MUST
+continue to flow through `Filter.Match(*LogEntry) bool`. Storage MUST validate
+versioned segment frames and checksums, publish complete generations before
+retirement, keep checkpoints separate from logs, and fail closed on
+unrecognised or corrupt data. Format changes require an explicit compatibility
+decision, verification steps and data-preservation plan: migration or a
+separate fresh store without modifying incompatible data.
+Rationale: reliable recovery, time-range access and cross-package
+interoperability depend on these invariants. The current format and recovery
+contract live in `docs/README.md`.
 
 ### III. Embedded UI Invariants
 User-facing UI work MUST stay inside the embedded UI architecture and preserve
@@ -60,14 +66,18 @@ format pipeline, so correctness depends on explicit, repeatable validation,
 while end-user docs may still present direct install and usage commands.
 
 ### V. Documentation and Release Discipline
-Changes MUST update the right documentation surface and release metadata at the
-same time as the code. End-user usage belongs in `README.md`, developer and
-testing guidance belongs in `docs/README.md`, conventions and critical rules
-changes MUST update `AGENTS.md`, and commits and PR titles MUST follow
-Conventional Commits while every PR carries exactly one release label from
-`release:patch`, `release:minor`, `release:major`, or `skip-release`.
-Rationale: Peek relies on docs and label-driven automation as operational
-interfaces, not optional polish.
+Every PR MUST review documentation against the actual change, including
+`README.md`, `docs/README.md`, `AGENTS.md`, scoped agent instructions, the
+Spec Kit constitution and templates, configuration/CLI examples and any other
+affected guidance. Update affected files in the same PR, or explicitly record
+why no update is needed. User-facing usage belongs in `README.md` and current
+architecture, development and testing in `docs/README.md`. Do not add
+historical issue/PR references, experiment narratives or temporary measurement
+results to durable guidance; keep evidence in issues and PRs. Commits and PR
+titles MUST follow Conventional Commits and every PR MUST carry exactly one
+release label from `release:patch`, `release:minor`, `release:major`, or
+`skip-release`. Rationale: documentation and label-driven automation are
+operational interfaces, not optional polish.
 
 ## Implementation Guardrails
 
@@ -81,8 +91,8 @@ interfaces, not optional polish.
   architecture, conventions, or critical rules MUST update `AGENTS.md` in the
   same change.
 - If a proposal needs to break any of these rules, the plan MUST record the
-  justification, migration steps, and validation needed before implementation
-  begins.
+  justification, compatibility and data-preservation steps where applicable,
+  and validation needed before implementation begins.
 
 ## Delivery Workflow & Quality Gates
 
@@ -94,9 +104,11 @@ interfaces, not optional polish.
   release updates.
 - Task lists MUST include constitution-driven work when applicable: Playwright
   coverage for UI changes, `mise`-based verification, docs updates,
-  release-label considerations, and AGENTS synchronization.
+  release-label considerations, and synchronization of affected agent
+  instructions, Spec Kit templates and other documentation.
 - Pull requests and reviews MUST verify constitution compliance explicitly, not
-  implicitly.
+  implicitly. Review the documentation checklist before approval and record
+  files updated or the reason no documentation change is required.
 - Work that changes governance or these repo-level rules MUST update this
   constitution, the affected templates, and any referenced guidance docs in the
   same change.
@@ -118,15 +130,13 @@ amendment.
 Versioning follows semantic versioning for governance: MAJOR for removing or
 redefining a principle in a backward-incompatible way, MINOR for adding a
 principle or materially expanding required behavior, and PATCH for
-clarifications or wording-only refinements. Because the previous file was an
-unratified placeholder template, this document is ratified as version 1.0.0 on
-first adoption.
+clarifications or wording-only refinements. The original ratification date
+remains fixed across amendments.
 
-Compliance review is mandatory for every spec, plan, task list, and PR that
-touches repo-level rules, delivery architecture, UI invariants, storage or
-query contracts, or release and documentation workflows. Reviews MUST name the
-affected constitutional principles and the verification artifacts that prove
+Compliance review is mandatory for every spec, plan, task list and PR.
+Identify applicable principles, including for documentation-only changes.
+Reviews MUST name the affected constitutional principles and the verification artifacts that prove
 compliance, and MUST confirm that required template updates, docs updates,
 AGENTS synchronization, and validation commands are present before approval.
 
-**Version**: 1.0.0 | **Ratified**: 2026-03-11 | **Last Amended**: 2026-03-11
+**Version**: 2.0.0 | **Ratified**: 2026-03-11 | **Last Amended**: 2026-12-30
