@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -24,15 +25,18 @@ var vanJS []byte
 
 // Server represents the HTTP server
 type Server struct {
-	storage       storage.Engine
-	upgrader      websocket.Upgrader
-	clients       map[*websocket.Conn]*client
-	mu            sync.RWMutex
-	defaultFilter query.Filter // Default filter applied to all queries (e.g., for fresh mode)
-	httpServer    *http.Server
-	Sources       func() []byte
-	stopping      bool
-	pumps         sync.WaitGroup
+	registrationGate     sync.Mutex // order: registrationGate, then mu
+	waitingRegistrations atomic.Int32
+	activeQueries        atomic.Int32
+	storage              storage.Engine
+	upgrader             websocket.Upgrader
+	clients              map[*websocket.Conn]*client
+	mu                   sync.RWMutex
+	defaultFilter        query.Filter // Default filter applied to all queries (e.g., for fresh mode)
+	httpServer           *http.Server
+	Sources              func() []byte
+	stopping             bool
+	pumps                sync.WaitGroup
 }
 
 type client struct {
@@ -258,6 +262,8 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 
 	// Execute query
 	executionStart := time.Now()
+	s.activeQueries.Add(1)
+	defer s.activeQueries.Add(-1)
 	entries, total, err := s.storage.QueryWithTimeRange(filter, tr, req.Limit, req.Offset)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -311,8 +317,38 @@ func (s *Server) handleFields(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]interface{}{"fields": fields})
 }
 
+// TryBeginCatchUp reserves one enlarged file batch without live clients.
+// New WebSocket registration cannot cross the reservation; it gets an initial
+// storage snapshot afterward. Existing clients always retain ordinary batching.
+// The returned release must be called after commit and publication; nil means
+// use the ordinary cap immediately. No waiting for the follower.
+func (s *Server) TryBeginCatchUp() func() {
+	// Existing HTTP readers should not repeatedly contend with enlarged rounds.
+	// A query can start during an already selected round; queries never wait on this gate.
+	if s.activeQueries.Load() != 0 || s.waitingRegistrations.Load() != 0 || !s.registrationGate.TryLock() {
+		return nil
+	}
+	s.mu.RLock()
+	allowed := len(s.clients) == 0 && !s.stopping && s.activeQueries.Load() == 0
+	s.mu.RUnlock()
+	if !allowed {
+		s.registrationGate.Unlock()
+		return nil
+	}
+	return s.registrationGate.Unlock
+}
+
 // handleWebSocket handles WS /logs
 func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
+	// Give pending handshakes priority over another catch-up round. This gate
+	// is independent of mu (BroadcastLog may acquire mu during the reservation).
+	s.waitingRegistrations.Add(1)
+	s.registrationGate.Lock()
+	defer func() {
+		s.waitingRegistrations.Add(-1)
+		s.registrationGate.Unlock()
+	}()
+
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		log.Printf("WebSocket upgrade error: %v", err)

@@ -16,17 +16,19 @@ import (
 )
 
 const (
-	maxSources    = 32
-	maxOpen       = 64 // retained handles, including drains
-	maxHistory    = 64
-	maxArchives   = 128
-	maxGaps       = 32
-	maxDirEntries = 4096
-	maxLine       = 256 << 10
-	chunkSize     = 64 << 10
-	batchRecords  = 256
-	pollInterval  = 250 * time.Millisecond
-	drainGrace    = 5 * time.Second
+	maxSources     = 32
+	maxOpen        = 64 // retained handles, including drains
+	maxHistory     = 64
+	maxArchives    = 128
+	maxGaps        = 32
+	maxDirEntries  = 4096
+	maxLine        = 256 << 10
+	chunkSize      = 64 << 10
+	batchRecords   = 256
+	catchUpChunk   = 4 * chunkSize
+	catchUpRecords = 4 * batchRecords
+	pollInterval   = 250 * time.Millisecond
+	drainGrace     = 5 * time.Second
 )
 
 // One source snapshot is the atomic unit of recovery. Generations[0] owns

@@ -537,6 +537,7 @@ func run(cfg *config.Config, stdin, showAll bool) (result error) {
 		if err != nil {
 			return err
 		}
+		manager.CatchUpGuard = srv.TryBeginCatchUp
 		srv.Sources = manager.Status
 	}
 	listener, err := srv.Listen(cfg.Server.Port)

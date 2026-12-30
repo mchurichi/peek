@@ -88,7 +88,17 @@ func (m *Manager) read(s *source, g *generation, r *cursor, now time.Time) (bool
 		return false, nil
 	}
 	r.idle = time.Time{}
-	data := m.buf[:min(size-r.pos, chunkSize)]
+	// Allow one large bounded round only when there is no other source or
+	// open generation to starve. Do not wait to accumulate records.
+	readLimit, lineLimit := m.batchLimits(size - r.pos)
+	if readLimit > chunkSize && m.CatchUpGuard != nil {
+		if release := m.CatchUpGuard(); release != nil {
+			defer release()
+		} else {
+			readLimit, lineLimit = chunkSize, batchRecords
+		}
+	}
+	data := m.buf[:min(size-r.pos, int64(readLimit))]
 	n, err := r.file.ReadAt(data, r.pos)
 	if err != nil && err != io.EOF {
 		return false, err
@@ -103,7 +113,7 @@ func (m *Manager) read(s *source, g *generation, r *cursor, now time.Time) (bool
 
 	var entries []*storage.LogEntry
 	used := 0
-	for lines := 0; used < n && lines < batchRecords; lines++ {
+	for lines := 0; used < n && lines < lineLimit; lines++ {
 		rest := data[used:]
 		i := bytes.IndexByte(rest, '\n')
 		piece := rest
@@ -181,4 +191,13 @@ func (m *Manager) read(s *source, g *generation, r *cursor, now time.Time) (bool
 		}
 	}
 	return r.pos < size, nil
+}
+
+// batchLimits trades a larger transaction for fewer synced checkpoints on
+// a backlogged single source. Multiple sources/drains retain the old cap.
+func (m *Manager) batchLimits(backlog int64) (int, int) {
+	if len(m.sources) == 1 && len(m.open) == 1 && backlog >= catchUpChunk {
+		return catchUpChunk, catchUpRecords
+	}
+	return chunkSize, batchRecords
 }

@@ -21,13 +21,16 @@ import (
 // One owner, no queues. Process at most one bounded chunk per generation
 // per round. A slow storage commit applies backpressure directly to readers.
 type Manager struct {
+	// CatchUpGuard optionally reserves a round without registered live clients.
+	// A nil release means the ordinary cap must be used. Configure before Run.
+	CatchUpGuard    func() func()
 	pipe            *ingest.Pipeline
 	patterns        []string
 	fromStart       bool
 	dbPath          string
 	sources         map[string]*source
 	open            map[string]*cursor
-	buf, verify     [chunkSize]byte
+	buf, verify     [catchUpChunk]byte
 	discoveryErrors []string
 	snapshot        atomic.Value
 	archiveCheck    map[string]time.Time
@@ -363,7 +366,7 @@ func (m *Manager) updateStatus() {
 	}
 	slices.SortFunc(rows, func(a, b status) int { return strings.Compare(a.Path, b.Path) })
 	data, _ := json.Marshal(map[string]any{"sources": rows, "discovery_errors": m.discoveryErrors, "open": len(m.open),
-		"limits": map[string]int{"sources": maxSources, "open": maxOpen, "readers": 1, "queue": 0, "line_bytes": maxLine, "chunk_bytes": chunkSize, "batch_records": batchRecords}})
+		"limits": map[string]int{"sources": maxSources, "open": maxOpen, "readers": 1, "queue": 0, "line_bytes": maxLine, "chunk_bytes": chunkSize, "batch_records": batchRecords, "catch_up_chunk_bytes": catchUpChunk, "catch_up_batch_records": catchUpRecords}})
 	m.snapshot.Store(data)
 }
 
