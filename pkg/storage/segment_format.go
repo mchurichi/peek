@@ -417,11 +417,40 @@ func parseFrameHeader(h []byte) (encoded, raw int, checksum uint32, err error) {
 // Recheck the header and payload at every read; do not accept unknown formats,
 // mutable length metadata, oversized decoded payloads, or corrupted blocks.
 func readSegmentFrame(f *os.File, meta segmentFrame, dec *zstd.Decoder) (segmentTxn, error) {
+	return readSegmentFrameWithScratch(f, meta, dec, nil)
+}
+
+// Scratch is owned only by the serial replay loop. A returned transaction's
+// raw record and checkpoint bytes borrow the decoded buffer until the next
+// read; apply must consume it immediately and clone retained checkpoint state.
+// Unusually large frames are not retained in the scratch buffers.
+type segmentReplayScratch struct {
+	block, decoded []byte
+}
+
+const replayScratchLimit = 1 << 20
+
+func replayBuffer(buf *[]byte, n int) []byte {
+	if n > replayScratchLimit {
+		return make([]byte, n)
+	}
+	if cap(*buf) < n {
+		*buf = make([]byte, n)
+	}
+	return (*buf)[:n]
+}
+
+func readSegmentFrameWithScratch(f *os.File, meta segmentFrame, dec *zstd.Decoder, scratch *segmentReplayScratch) (segmentTxn, error) {
 	var zero segmentTxn
 	if meta.encoded <= 0 || meta.encoded > segmentMaxEncoded || meta.raw <= 0 || meta.raw > segmentMaxFrame {
 		return zero, errors.New("frame metadata outside bounds")
 	}
-	block := make([]byte, segmentHeaderSize+meta.encoded)
+	var block []byte
+	if scratch == nil {
+		block = make([]byte, segmentHeaderSize+meta.encoded)
+	} else {
+		block = replayBuffer(&scratch.block, segmentHeaderSize+meta.encoded)
+	}
 	if _, err := f.ReadAt(block, meta.offset); err != nil {
 		return zero, err
 	}
@@ -436,7 +465,13 @@ func readSegmentFrame(f *os.File, meta segmentFrame, dec *zstd.Decoder) (segment
 	if crc32.Checksum(encoded, segmentCRC) != meta.checksum {
 		return zero, errors.New("compressed frame checksum mismatch")
 	}
-	data, err := dec.DecodeAll(encoded, make([]byte, 0, meta.raw))
+	var dst []byte
+	if scratch == nil {
+		dst = make([]byte, 0, meta.raw)
+	} else {
+		dst = replayBuffer(&scratch.decoded, meta.raw)[:0:meta.raw]
+	}
+	data, err := dec.DecodeAll(encoded, dst)
 	if err != nil {
 		return zero, err
 	}
