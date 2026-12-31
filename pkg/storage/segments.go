@@ -684,6 +684,7 @@ func (s *SegmentStorage) replayFile(f *os.File, path string, allowRepair bool) (
 		}
 		return offset, f.Sync()
 	}
+	var scratch segmentReplayScratch
 	for offset < size {
 		if size-offset < segmentHeaderSize {
 			// Only a recognizable partial final header is a torn append.
@@ -710,7 +711,7 @@ func (s *SegmentStorage) replayFile(f *os.File, path string, allowRepair bool) (
 			return truncate()
 		}
 		meta := segmentFrame{file: path, offset: offset, encoded: n, raw: raw, checksum: checksum}
-		tx, err := readSegmentFrame(f, meta, s.decoder)
+		tx, err := readSegmentFrameWithScratch(f, meta, s.decoder, &scratch)
 		if err != nil {
 			return 0, err
 		}
@@ -819,6 +820,8 @@ func (s *SegmentStorage) available() error {
 	return nil
 }
 
+// apply retains owned strings and cloned checkpoint state only; replay may
+// reuse the raw decoded frame bytes immediately after this returns.
 func (s *SegmentStorage) apply(tx segmentTxn, meta segmentFrame) {
 	frameID := len(s.frames)
 	s.frames = append(s.frames, meta)
