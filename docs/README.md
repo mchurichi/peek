@@ -366,3 +366,7 @@ Peek uses label-driven release automation in GitHub Actions:
 - Log export/download
 - TLS/HTTPS support
 - Additional log formats
+
+### Profile-guided build comparison
+
+For an isolated Linux comparison of Go profile-guided compilation against the ordinary build, run `scripts/benchmarks/pgo.sh /absolute/new-results-directory` with the pinned `mise` toolchain and Bash. It trains on the deterministic component benchmarks, builds two binaries with matching release-style flags (PGO off versus the measured profile), runs Go tests for each, and exercises the existing independent CLI oracle on fresh stores in alternating pairs. Keep generated profiles, binaries, and raw measurements outside the repository. Profile generation and comparison are opt-in development tools; normal builds and releases are unchanged.
